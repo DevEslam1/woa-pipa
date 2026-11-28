@@ -27,21 +27,72 @@ jobs:
       - name: Install matching Windows SDK and WDK
         shell: pwsh
         run: |
-          winget install --id Microsoft.WindowsSDK.10.0.28000 --exact --silent --accept-package-agreements --accept-source-agreements
-          if ($LASTEXITCODE -ne 0) { throw "Windows SDK installation failed: $LASTEXITCODE" }
-          winget install --id Microsoft.WindowsWDK.10.0.28000 --exact --silent --accept-package-agreements --accept-source-agreements
-          if ($LASTEXITCODE -ne 0) { throw "WDK installation failed: $LASTEXITCODE" }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          Write-Host '=== Pre-installed Windows Kits ==='
+          Get-ChildItem (Join-Path $kits 'Include') -ErrorAction SilentlyContinue | Select-Object Name
+
+          function Install-WingetPkg([string]$Id, [string]$Version) {
+            Write-Host "Installing $Id ($Version) via winget..."
+            winget install --id $Id --version $Version --exact --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -eq 0) { return $true }
+            Write-Warning "winget $Id ($Version) exited with $LASTEXITCODE"
+            return $false
+          }
+
+          function Install-BurnDirect([string]$Name, [string]$Url, [string]$Sha256) {
+            $exe = Join-Path $env:TEMP "$Name.exe"
+            $log = Join-Path $env:TEMP "$Name-install.log"
+            Write-Host "Downloading $Name directly..."
+            Invoke-WebRequest -Uri $Url -OutFile $exe -ErrorAction Stop
+            $actual = (Get-FileHash -Path $exe -Algorithm SHA256).Hash
+            if ($actual -ne $Sha256) { throw "SHA256 mismatch for ${Name}: $actual != $Sha256" }
+            $proc = Start-Process -FilePath $exe -ArgumentList @('/q', '/norestart', '/log', $log) -Wait -PassThru
+            Write-Host "$Name direct installer exited with $($proc.ExitCode)"
+            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { return $true }
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            return $false
+          }
+
+          $installed = $false
+          $sdk28Ok = Install-WingetPkg 'Microsoft.WindowsSDK.10.0.28000' '10.0.28000.2526'
+          if (-not $sdk28Ok) {
+            $sdk28Ok = Install-BurnDirect 'winsdksetup-28000' 'https://download.microsoft.com/download/06fc99ac-527e-451e-a536-8866695a2e7e/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' '02988EA51EAB2A2DB53E19735E51C97A6D221ADA74B9174FA0868870B9403BA0'
+          }
+          if ($sdk28Ok) {
+            $wdk28Ok = Install-WingetPkg 'Microsoft.WindowsWDK.10.0.28000' '10.1.28000.2526'
+            if (-not $wdk28Ok) {
+              $wdk28Ok = Install-BurnDirect 'wdksetup-28000' 'https://download.microsoft.com/download/eb29e759-d7ad-4541-b60c-e9774ad8c593/KIT_BUNDLE_WDK_MEDIACREATION/wdksetup.exe' 'C80040A9DBA50460CAE149580A41C05B32742FB0463683945905F55949CAEF78'
+            }
+            $installed = $wdk28Ok
+          }
+
+          if (-not $installed) {
+            Write-Host '=== Falling back to Windows SDK/WDK 26100 ==='
+            if (-not (Test-Path (Join-Path $kits 'Include\10.0.26100.0\um\windows.h'))) {
+              [void](Install-WingetPkg 'Microsoft.WindowsSDK.10.0.26100' '10.0.26100.7705')
+            }
+            $wdk26Ok = Install-WingetPkg 'Microsoft.WindowsWDK.10.0.26100' '10.1.26100.6584'
+            if (-not $wdk26Ok) {
+              $wdk26Ok = Install-BurnDirect 'wdksetup-26100' 'https://download.microsoft.com/download/41fb59c2-1723-45f9-a270-96b73ad58233/KIT_BUNDLE_WDK_MEDIACREATION/wdksetup.exe' 'ED82C46BD98E0F1D07FD6E5075900E42AEDC3FA5E68C06A8764B3DC5303CFF1B'
+            }
+            $installed = $wdk26Ok
+          }
+          if (-not $installed) { throw 'Failed to install any matching Windows SDK + WDK' }
 
       - name: Verify ARM64 driver toolchain
         shell: pwsh
         run: |
           $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
-          if (-not (Test-Path (Join-Path $kits 'Include\10.0.28000.0\km\ntddk.h'))) {
+          $wdkHeader = Get-ChildItem (Join-Path $kits 'Include\*\km\ntddk.h') -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $wdkHeader) {
             Get-ChildItem (Join-Path $kits 'Include') -ErrorAction SilentlyContinue | Select-Object FullName
             throw 'WDK kernel headers were not found after installation.'
           }
+          $wdkVer = $wdkHeader.Directory.Parent.Name
+          "WDK_VER=$wdkVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           where.exe msbuild
-          Write-Host "WDK root: $kits"
+          Write-Host "WDK root: $kits (version: $wdkVer)"
 
       - name: Build all 5 ARM64 drivers
         shell: pwsh
@@ -54,8 +105,8 @@ jobs:
             'drivers\pipabt\pipabt.vcxproj'
           )
           foreach ($proj in $targets) {
-            Write-Host "=== Building $proj (Release|ARM64) ==="
-            msbuild $proj /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /v:minimal
+            Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
+            msbuild $proj /m /p:Configuration=Release /p:Platform=ARM64 /p:WindowsTargetPlatformVersion=$env:WDK_VER /p:SignMode=Off /v:minimal
             if ($LASTEXITCODE -ne 0) { throw "MSBuild failed for ${proj}: $LASTEXITCODE" }
           }
 
