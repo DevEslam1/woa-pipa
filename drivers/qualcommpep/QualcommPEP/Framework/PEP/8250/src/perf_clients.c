@@ -60,10 +60,9 @@ int po_fx_required_compile(pofx_required_catalog_t* c, const program_idx_t* idx,
                     if (a->kind == POWER_PSTATE_ADJUST) {
                         const uint32_t selector = a->u.pstate_adjust.fields[0];
                         const uint32_t target = a->u.pstate_adjust.fields[1];
-                        if (selector >= 32u || target >= 32u ||
+                        if (selector >= 32u || target >= AEOB_MAX_PSTATES ||
                             !(idx->p_state_set_mask[comp] & (UINT32_C(1) << selector)) ||
-                            !(idx->p_state_mask[comp][selector] & (UINT32_C(1) << target)) ||
-                            (seen & (UINT32_C(1) << selector)))
+                            !AEOB_PSTATE_TEST(idx->p_state_mask[comp][selector], target))
                             goto fail;
                         seen |= UINT32_C(1) << selector;
                     } else {
@@ -84,10 +83,10 @@ int po_fx_required_compile(pofx_required_catalog_t* c, const program_idx_t* idx,
             if (!(idx->p_state_set_mask[comp] & (UINT32_C(1) << set)))
                 continue;
             c->p_state_masks[comp][set] = idx->p_state_mask[comp][set];
-            if (!c->p_state_masks[comp][set])
+            if (!AEOB_PSTATE_ANY(c->p_state_masks[comp][set]))
                 goto fail;
-            for (state = 0u; state < 32u; ++state) {
-                if (!(idx->p_state_mask[comp][set] & (UINT32_C(1) << state)))
+            for (state = 0u; state < AEOB_MAX_PSTATES; ++state) {
+                if (!AEOB_PSTATE_TEST(idx->p_state_mask[comp][set], state))
                     continue;
                 if (program_idx_compile(idx, blob, bytes, PROGRAM_P_STATE, comp, set, state, NULL,
                                         ps) != POWER_OK ||

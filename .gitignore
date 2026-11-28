@@ -10,3 +10,12 @@ kona_bsp/
 firmware/
 config_snapshot_*/
 hive_backup_*/
+__pycache__/
+*.py[cod]
+*.sys
+*.cat
+*.pfx
+*.cer
+*.mbn
+*.tlv
+artifacts/

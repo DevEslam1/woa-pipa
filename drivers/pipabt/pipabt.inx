@@ -1,5 +1,5 @@
 ;
-; pipabt.inf - KTZ8866 backlight (Xiaomi Pad 6 / pipa), test driver
+; pipabt.inf - QCA6390 Bluetooth probe (Xiaomi Pad 6 / pipa), test driver
 ;
 [Version]
 Signature   = "$WINDOWS NT$"

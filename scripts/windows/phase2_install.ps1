@@ -1,13 +1,30 @@
-# Phase 2 (Claude): Install Windows 11 to pipa via TWRP mass storage.
-# DESTRUCTIVE ONLY for tablet partitions 34 (esp) and 35 (win), after exact size checks + typed YES.
+# Phase 2: Install Windows 11 ARM64 to Xiaomi Pad 6 (pipa) via mass storage.
+# Dynamically discovers 128 GB / 256 GB / 512 GB 4K-sector UFS GPT disks and 'esp'/'win' partitions.
+# DESTRUCTIVE ONLY for the resolved 'esp' and 'win' GPT partitions, after exact safety checks + typed YES.
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
 $ws   = Split-Path $root -Parent
-Start-Transcript -Path (Join-Path $root 'logs\phase2.log') -Force | Out-Null
+$logsDir = Join-Path $root 'logs'
+New-Item -ItemType Directory -Force $logsDir | Out-Null
+Start-Transcript -Path (Join-Path $logsDir 'phase2.log') -Force | Out-Null
+
+$diskLib = Join-Path $root 'pipa_disk_lib.ps1'
+if (-not (Test-Path $diskLib)) {
+  Write-Host "ERROR: Missing $diskLib" -ForegroundColor Red
+  Stop-Transcript | Out-Null
+  Read-Host 'Press Enter to exit'
+  exit 1
+}
+. $diskLib
+
 $adb = 'C:\platform-tools\adb.exe'
 $wim = Join-Path $ws 'install_pro.wim'
-$ESP_SIZE = 1073741824          # p34: 262144 x 4096
-$WIN_SIZE = 241330814976        # p35: 58918656 x 4096
+if (-not (Test-Path $wim)) {
+  $repoRoot = Split-Path $ws -Parent
+  $altWim = Join-Path $repoRoot 'install_pro.wim'
+  if (Test-Path $altWim) { $wim = $altWim }
+}
+
 function Step($t) { Write-Host "`n==== $t ====" -ForegroundColor Cyan }
 function Fail($t) { Write-Host "ERROR: $t" -ForegroundColor Red; Stop-Transcript | Out-Null; Read-Host 'Press Enter to exit'; exit 1 }
 
@@ -16,54 +33,94 @@ if (-not (Test-Path $wim)) { Fail "install_pro.wim not found at $wim" }
 $info = dism /English /Get-WimInfo /WimFile:$wim
 $info | Write-Host
 $idx = $null; $cur = $null
-foreach ($l in $info) { if ($l -match 'Index : (\d+)') { $cur = $Matches[1] }; if ($l -match 'Name : Windows 11 Pro$') { $idx = $cur } }
+foreach ($l in $info) {
+  if ($l -match 'Index : (\d+)') { $cur = $Matches[1] }
+  if ($l -match 'Name : Windows 11 Pro$') { $idx = $cur }
+}
 if (-not $idx) { $idx = 1; Write-Host 'Pro not found by name; using index 1' -ForegroundColor Yellow }
 Write-Host "Using image index $idx"
 
 Step 'Start mass storage on tablet (whole sda)'
-# Whole UFS LUN0 = 61880320 x 4096 = 253461790720 bytes. Anything smaller is a partition-only export.
-$UFS_SIZE = 253461790720
-function FindDisk { Update-HostStorageCache; Get-Disk | Where-Object { $_.LogicalSectorSize -eq 4096 -and $_.Size -eq $UFS_SIZE -and $_.BusType -eq 'USB' } }
-$disk = FindDisk
-if (-not $disk) {
-  if ((& $adb get-state 2>&1) -notmatch 'recovery') { Fail 'adb cannot reach TWRP to reconfigure mass storage. Reboot the tablet into recovery (Power+Vol Up) and run this again.' }
-  & $adb push (Join-Path $root 'msc_sda.sh') /tmp/msc_sda.sh
-  & $adb shell 'chmod 755 /tmp/msc_sda.sh; nohup sh /tmp/msc_sda.sh > /tmp/msc.log 2>&1 &'
-  for ($i=0; $i -lt 40 -and -not $disk; $i++) { Start-Sleep 2; $disk = FindDisk }
+$pipaDisk = $null
+try {
+  $pipaDisk = Find-PipaDisk -Quiet
+} catch {
+  Fail $_.Exception.Message
 }
-if (-not $disk) { Fail 'Tablet UFS did not appear as a disk. Do NOT initialize any disk Windows offers.' }
-if (@($disk).Count -ne 1) { Fail 'More than one candidate disk; aborting' }
-$disk | Format-List Number,FriendlyName,BusType,Size,LogicalSectorSize,PhysicalSectorSize,PartitionStyle,NumberOfPartitions | Out-String | Write-Host
-if ($disk.PartitionStyle -ne 'GPT') { Fail "Disk shows as $($disk.PartitionStyle), not GPT. STOP. Never click Initialize." }
-$n = $disk.Number
-$p34 = Get-Partition -DiskNumber $n -PartitionNumber 34 -ErrorAction SilentlyContinue
-$p35 = Get-Partition -DiskNumber $n -PartitionNumber 35 -ErrorAction SilentlyContinue
-if (-not $p34 -or -not $p35) { Fail 'Partitions 34/35 not found' }
-Write-Host ("p34 size {0}  type {1}" -f $p34.Size, $p34.GptType)
-Write-Host ("p35 size {0}  type {1}" -f $p35.Size, $p35.GptType)
-if ($p34.Size -ne $ESP_SIZE -or $p35.Size -ne $WIN_SIZE) { Fail 'Partition sizes do not match the verified layout. Aborting without changes.' }
 
-$used = (Get-PSDrive -PSProvider FileSystem).Name
-$W = @('W','V','U','R','Q','P') | Where-Object { $used -notcontains $_ } | Select-Object -First 1
-$S = @('S','T','Y','O','N','M') | Where-Object { $used -notcontains $_ } | Select-Object -First 1
-Write-Host "`nAbout to FORMAT on disk $n ($($disk.FriendlyName)):" -ForegroundColor Yellow
-Write-Host "  partition 35 (win, 224.7 GiB) -> NTFS 'Windows' as ${W}:" -ForegroundColor Yellow
-Write-Host "  partition 34 (esp, 1 GiB)     -> FAT32 'ESP' as ${S}:" -ForegroundColor Yellow
+if (-not $pipaDisk) {
+  if ((& $adb get-state 2>&1) -notmatch 'recovery') {
+    Fail 'Tablet UFS not visible and adb cannot reach TWRP/recovery. Enter UEFI Mass Storage (hold Vol Down) or recovery and run this again.'
+  }
+  $mscScript = Join-Path $root 'msc_sda.sh'
+  if (-not (Test-Path $mscScript)) {
+    $mscScript = Join-Path (Join-Path (Split-Path $root -Parent) 'android') 'msc_sda.sh'
+  }
+  if (-not (Test-Path $mscScript)) { Fail 'msc_sda.sh not found' }
+  & $adb push $mscScript /tmp/msc_sda.sh
+  & $adb shell 'chmod 755 /tmp/msc_sda.sh; nohup sh /tmp/msc_sda.sh > /tmp/msc.log 2>&1 &'
+  for ($i = 0; $i -lt 40 -and -not $pipaDisk; $i++) {
+    Start-Sleep 2
+    try { $pipaDisk = Find-PipaDisk -Quiet } catch { Fail $_.Exception.Message }
+  }
+}
+
+if (-not $pipaDisk) { Fail 'Tablet UFS did not appear as a 4K-sector pipa GPT disk. Do NOT initialize any disk Windows offers.' }
+
+$disk = $pipaDisk.Disk
+$disk | Format-List Number,FriendlyName,BusType,Size,LogicalSectorSize,PhysicalSectorSize,PartitionStyle,NumberOfPartitions | Out-String | Write-Host
+Write-Host ("Detected Xiaomi Pad 6 (pipa) variant: {0} ({1:N2} GiB)" -f $pipaDisk.Variant, ($pipaDisk.Size / [double]1GB)) -ForegroundColor Green
+
+try {
+  $parts = Resolve-PipaPartitions -PipaDisk $pipaDisk -RequireEsp -RequireWin
+} catch {
+  Fail $_.Exception.Message
+}
+
+$n = $pipaDisk.DiskNumber
+$espEntry = $parts.EspEntry
+$winEntry = $parts.WinEntry
+$espPart  = $parts.EspPartition
+$winPart  = $parts.WinPartition
+
+$espNum = [int]$espPart.PartitionNumber
+$winNum = [int]$winPart.PartitionNumber
+
+Write-Host ("ESP: partition {0} (GPT name '{1}', {2:N2} GiB / {3} bytes, type {4})" -f $espNum, $espEntry.Name, ($espEntry.Size / [double]1GB), $espEntry.Size, $espEntry.TypeGuid)
+Write-Host ("WIN: partition {0} (GPT name '{1}', {2:N2} GiB / {3} bytes, type {4})" -f $winNum, $winEntry.Name, ($winEntry.Size / [double]1GB), $winEntry.Size, $winEntry.TypeGuid)
+
+$W = Get-FreeDriveLetter -Preferred @('W', 'V', 'U', 'R', 'Q', 'P')
+if (-not $W) { Fail 'No free drive letter available for Windows target' }
+$S = Get-FreeDriveLetter -Preferred @('S', 'T', 'Y', 'O', 'N', 'M')
+if (-not $S -or $S -eq $W) { Fail 'No free drive letter available for ESP target' }
+
+Write-Host "`nAbout to FORMAT on disk $n ($($disk.FriendlyName), $($pipaDisk.Variant)):" -ForegroundColor Yellow
+Write-Host ("  partition {0} ({1}, {2:N2} GiB) -> NTFS 'Windows' as {3}:" -f $winNum, $winEntry.Name, ($winEntry.Size / [double]1GB), $W) -ForegroundColor Yellow
+Write-Host ("  partition {0} ({1}, {2:N2} GiB) -> FAT32 'ESP' as {3}:" -f $espNum, $espEntry.Name, ($espEntry.Size / [double]1GB), $S) -ForegroundColor Yellow
 Write-Host '  Nothing else on the disk is touched.' -ForegroundColor Yellow
 if ((Read-Host 'Type YES to continue') -cne 'YES') { Fail 'Cancelled by user' }
 
 Step 'Format + assign letters (diskpart)'
 $dp = Join-Path $env:TEMP 'pipa_dp.txt'
-@"
-select disk $n
-select partition 35
-format fs=ntfs quick label=Windows
-assign letter=$W
-select partition 34
-format fs=fat32 quick label=ESP
-assign letter=$S
-exit
-"@ | Set-Content -Encoding ASCII $dp
+$espIdLine = if ($espEntry.TypeGuid -ne $script:PipaGptTypeEsp) {
+  "set id=$script:PipaGptTypeEsp"
+} else {
+  ''
+}
+$dpLines = @(
+  "select disk $n",
+  "select partition $winNum",
+  'format fs=ntfs quick label=Windows',
+  "assign letter=$W",
+  "select partition $espNum",
+  'format fs=fat32 quick label=ESP'
+)
+if ($espIdLine) { $dpLines += $espIdLine }
+$dpLines += @(
+  "assign letter=$S",
+  'exit'
+)
+$dpLines | Set-Content -Encoding ASCII $dp
 diskpart /s $dp | Write-Host
 if (-not (Test-Path "${W}:\") -or -not (Test-Path "${S}:\")) { Fail 'Drive letters not available after diskpart' }
 
@@ -93,9 +150,9 @@ bcdedit /store $bcd /enum all | Write-Host
 Step 'Detach drive letters'
 @"
 select disk $n
-select partition 35
+select partition $winNum
 remove letter=$W
-select partition 34
+select partition $espNum
 remove letter=$S
 exit
 "@ | Set-Content -Encoding ASCII $dp

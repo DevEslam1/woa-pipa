@@ -269,8 +269,8 @@ static NTSTATUS LoadBtFile(PCWSTR path, UCHAR **buf, ULONG *len)
     return st;
 }
 
-/* NVM tweak: keep the controller at 115200 and do NOT enable in-band sleep (we have no IBS handling) */
-static VOID NvmFixup(UCHAR *d, ULONG size)
+/* NVM tweak: rewrite baud tag and optionally clear in-band sleep tag (LeaveNvmDeepSleep=0) */
+static VOID NvmFixup(UCHAR *d, ULONG size, BOOLEAN leaveDeepSleep)
 {
     ULONG tl, length, type, idx; UCHAR *data;
     if (size < 4) return;
@@ -283,19 +283,22 @@ static VOID NvmFixup(UCHAR *d, ULONG size)
         UCHAR *v = data + idx + 12;
         if (idx + 12 + tlen > length) break;
         if (tag == 17 && tlen >= 3) { LOG("bt: nvm HCI tag %02X %02X %02X -> baud code %02X", v[0], v[1], v[2], g_nvmBaud); v[1] = g_nvmBaud; }
-        if (tag == 27 && tlen >= 1) { LOG("bt: nvm deep-sleep tag %02X -> off", v[0]); v[0] &= 0xFE; }
+        if (tag == 27 && tlen >= 1) {
+            if (leaveDeepSleep) { LOG("bt: nvm deep-sleep tag %02X -> kept", v[0]); }
+            else { LOG("bt: nvm deep-sleep tag %02X -> off", v[0]); v[0] &= 0xFE; }
+        }
         if (tag == 2 && tlen == 6) LOG("bt: nvm bd_addr %02X:%02X:%02X:%02X:%02X:%02X", v[5], v[4], v[3], v[2], v[1], v[0]);
         idx += 12 + tlen;
     }
 }
 
-static BOOLEAN Download(PUCHAR se, PCWSTR path, BOOLEAN nvm)
+static BOOLEAN Download(PUCHAR se, PCWSTR path, BOOLEAN nvm, BOOLEAN leaveDeepSleep)
 {
     UCHAR *d = NULL, seg[2 + 243]; ULONG size = 0, off, segsz, nseg = 0, mode = 0, st;
     NTSTATUS ns = LoadBtFile(path, &d, &size);
     LOG("bt: load %ws st=%08X size=%lu", path, ns, size);
     if (!NT_SUCCESS(ns)) return FALSE;
-    if (nvm) NvmFixup(d, size);
+    if (nvm) NvmFixup(d, size, leaveDeepSleep);
     else if (size >= 4 + 12) { mode = d[4 + 10]; LOG("bt: patch total=%lu data=%lu dl_mode=%lu rom_build=%04X patch=%04X", 
         d[4] | (d[5] << 8) | (d[6] << 16), d[8] | (d[9] << 8) | (d[10] << 16), mode, d[18] | (d[19] << 8), d[20] | (d[21] << 8)); }
     g_verbose = FALSE;
@@ -319,7 +322,7 @@ static BOOLEAN Download(PUCHAR se, PCWSTR path, BOOLEAN nvm)
     return TRUE;
 }
 
-static BOOLEAN BtFirmware(PUCHAR se, UCHAR rom, const UCHAR *bdaddr)
+static BOOLEAN BtFirmware(PUCHAR se, UCHAR rom, const UCHAR *bdaddr, BOOLEAN leaveDeepSleep)
 {
     WCHAR p1[80], p2[80]; UCHAR r[16]; ULONG st;
     static const UCHAR nolog[] = { 0x14, 0x00 };
@@ -329,9 +332,9 @@ static BOOLEAN BtFirmware(PUCHAR se, UCHAR rom, const UCHAR *bdaddr)
     /* honor CTS during the download so the controller can throttle us */
     W(SE_UART_TX_TRANS_CFG, R(SE_UART_TX_TRANS_CFG) & ~(1u << 1));
     KeQuerySystemTimePrecise(&t0);
-    if (!Download(se, p1, FALSE)) return FALSE;
+    if (!Download(se, p1, FALSE, FALSE)) return FALSE;
     MsSleep(10);
-    if (!Download(se, p2, TRUE)) return FALSE;
+    if (!Download(se, p2, TRUE, leaveDeepSleep)) return FALSE;
     KeQuerySystemTimePrecise(&t1);
     LOG("bt: firmware download took %lu ms", (ULONG)((t1.QuadPart - t0.QuadPart) / 10000));
     st = HciCmd(se, 0xFC17, nolog, 2, NULL, 0, 1000);
@@ -397,7 +400,7 @@ static BOOLEAN ReadVersion(PUCHAR se, UCHAR *rom)
 }
 
 
-static PUCHAR BtProbe(const UCHAR *bdaddr, BOOLEAN fast)
+static PUCHAR BtProbe(const UCHAR *bdaddr, BOOLEAN fast, BOOLEAN leaveDeepSleep)
 {
     PUCHAR gcc, wrap, se; ULONG qver, samp, n, fw, sclk; UCHAR rom;
 
@@ -440,7 +443,7 @@ static PUCHAR BtProbe(const UCHAR *bdaddr, BOOLEAN fast)
             else { LOG("bt: no answer at 3 Mbaud"); goto fail; }
         } else goto fail;
     }
-    if (BtFirmware(se, rom, bdaddr)) {
+    if (BtFirmware(se, rom, bdaddr, leaveDeepSleep)) {
         LOG("bt: controller ready");
         return se;                       /* stays mapped: the HCI transport uses it */
     }
@@ -484,8 +487,9 @@ typedef struct _FDO_CTX {
     WDFSPINLOCK txLock;    /* spinlock: the WAKE_ACK is sent straight from the RX DPC */
     BTHX_CAPABILITIES caps;
     ULONG cntTx, cntEvt, cntAcl, cntSco, isrCount, ioctlLogged, polls, rawLogged;
+    BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep;
     volatile BOOLEAN ibsAwake; ULONG ibsWakeInd, ibsSleepInd, ibsWakeTimeout;
-    KEVENT wakeAck; WDFWORKITEM ackWork;
+    KEVENT wakeAck;
     WDFSPINLOCK parseLock;
     WDFTIMER poll;
 } FDO_CTX, *PFDO_CTX;
@@ -593,10 +597,12 @@ static VOID ParseByte(PFDO_CTX c, UCHAR b)
             return;
         }
         if (b == 0xFC) { c->ibsAwake = TRUE; KeSetEvent(&c->wakeAck, 0, FALSE); return; }
-        if (b == 0xFE) {   /* controller wants to sleep: wake it straight back up (sleep/wake round trips lag HID input) */
-            static const UCHAR wake = 0xFD;
+        if (b == 0xFE) {   /* controller wants to sleep */
             c->ibsAwake = FALSE; c->ibsSleepInd++;
-            WdfSpinLockAcquire(c->txLock); UartTxIbs(c->se, wake); WdfSpinLockRelease(c->txLock);
+            if (c->keepControllerAwake) {   /* wake it straight back up (sleep/wake round trips lag HID input) */
+                static const UCHAR wake = 0xFD;
+                WdfSpinLockAcquire(c->txLock); UartTxIbs(c->se, wake); WdfSpinLockRelease(c->txLock);
+            }
             return;
         }
         if (b != 0x04 && b != 0x02 && b != 0x03) return;   /* wait for an event, ACL or SCO type byte */
@@ -650,23 +656,12 @@ VOID RxPoll(WDFTIMER t)
     WdfInterruptReleaseLock(c->irq);
     ProcessRing(c, c->irq);
     c->polls++;
-    if (c->polls % 40 == 0) {    /* every ~2 s: RX/TX/IBS counters (temporary, for the mouse-lag hunt) */
+    if (c->verboseStats && (c->polls % 40 == 0)) {    /* every ~2 s when VerboseStats=1: RX/TX/IBS counters */
         PUCHAR se = c->se;
         LOG("bthx: t=%lus isr %lu evt %lu acl %lu(parked %lu/%lu) tx %lu ibs wake %lu sleep %lu wto %lu drop %lu | s=%08X rxfifo=%08X ios=%08X",
             c->polls / 20, c->isrCount, c->cntEvt, c->cntAcl, c->aclCount, c->evtCount, c->cntTx, c->ibsWakeInd, c->ibsSleepInd,
             c->ibsWakeTimeout, c->rdrop, R(SE_GENI_S_IRQ_STATUS), R(SE_GENI_RX_FIFO_STATUS), R(SE_GENI_IOS));
     }
-}
-
-EVT_WDF_WORKITEM AckWork;
-VOID AckWork(WDFWORKITEM wi)
-{
-    PFDO_CTX c = FdoCtx((WDFDEVICE)WdfWorkItemGetParentObject(wi));
-    static const UCHAR ack = 0xFC;
-    WdfSpinLockAcquire(c->txLock);
-    UartTxIbs(c->se, ack);
-    c->ibsAwake = TRUE;
-    WdfSpinLockRelease(c->txLock);
 }
 
 static NTSTATUS WriteHci(PFDO_CTX c, WDFREQUEST req, size_t inLen)
@@ -797,6 +792,30 @@ static NTSTATUS AddChild(PFDO_CTX c)
 }
 
 /* ---------------- bring-up thread ---------------- */
+static VOID LoadTunables(PFDO_CTX c)
+{
+    WDFKEY k;
+    const struct { PCWSTR name; PBOOLEAN dst; } opts[] = {
+        { L"VerboseStats",        &c->verboseStats },
+        { L"KeepControllerAwake", &c->keepControllerAwake },
+        { L"LeaveNvmDeepSleep",   &c->leaveNvmDeepSleep },
+    };
+    ULONG i;
+    c->verboseStats = FALSE;
+    c->keepControllerAwake = TRUE;
+    c->leaveNvmDeepSleep = FALSE;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(c->dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        for (i = 0; i < RTL_NUMBER_OF(opts); i++) {
+            UNICODE_STRING u; ULONG val = 0;
+            RtlInitUnicodeString(&u, opts[i].name);
+            if (NT_SUCCESS(WdfRegistryQueryULong(k, &u, &val))) *opts[i].dst = (val != 0);
+        }
+        WdfRegistryClose(k);
+    }
+    LOG("bt: tunables VerboseStats=%u KeepControllerAwake=%u LeaveNvmDeepSleep=%u",
+        (ULONG)c->verboseStats, (ULONG)c->keepControllerAwake, (ULONG)c->leaveNvmDeepSleep);
+}
+
 static VOID GetBdAddr(PFDO_CTX c)
 {
     WDFKEY k; UNICODE_STRING n; ULONG lo = 0, hi = 0; BOOLEAN have = FALSE;
@@ -825,10 +844,10 @@ static VOID BtThread(PVOID ctx)
     GetBdAddr(c);
     /* BT_EN low->high so the QCA6390 BT core boots fresh, then talk to it */
     SetOut(21, 0); MsSleep(50); SetOut(21, 1); MsSleep(150);
-    se = BtProbe(c->bdaddr, TRUE);
+    se = BtProbe(c->bdaddr, TRUE, c->leaveNvmDeepSleep);
     if (!se) {      /* retry the proven 115200 path from a fresh controller boot */
         SetOut(21, 0); MsSleep(50); SetOut(21, 1); MsSleep(150);
-        se = BtProbe(c->bdaddr, FALSE);
+        se = BtProbe(c->bdaddr, FALSE, c->leaveNvmDeepSleep);
     }
     if (se) {
         /* switch RX to interrupt mode */
@@ -865,6 +884,7 @@ NTSTATUS PwrDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
     c = FdoCtx(dev); c->dev = dev;
+    LoadTunables(c);
     InitializeListHead(&c->evtList); InitializeListHead(&c->aclList);
     c->caps.MaxAclTransferInSize = MAX_PKT;
     c->caps.ScoSupport = ScoSupportHCIBypass;
@@ -877,12 +897,6 @@ NTSTATUS PwrDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     st = WdfSpinLockCreate(&a, &c->parseLock); if (!NT_SUCCESS(st)) return st;
     KeInitializeEvent(&c->wakeAck, NotificationEvent, FALSE);
     c->ibsAwake = TRUE;
-    {
-        WDF_WORKITEM_CONFIG wc; WDF_OBJECT_ATTRIBUTES wa;
-        WDF_WORKITEM_CONFIG_INIT(&wc, AckWork); wc.AutomaticSerialization = FALSE;
-        WDF_OBJECT_ATTRIBUTES_INIT(&wa); wa.ParentObject = dev;
-        st = WdfWorkItemCreate(&wc, &wa, &c->ackWork); if (!NT_SUCCESS(st)) return st;
-    }
     {
         WDF_TIMER_CONFIG tc; WDF_OBJECT_ATTRIBUTES ta;
         WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, RxPoll, 50);

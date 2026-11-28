@@ -3,6 +3,9 @@
   the QCA6390 Wi-Fi (17cb:1101) through the Kona MCFG (ECAM at 0x60000000, segment 0).
 
   The stock Android UEFI has no PcieDxe. This driver does what Linux does at boot:
+    - QCA6390 WLAN_EN on TLMM North gpio20 (+ PMU settle delay before releasing PERST#)
+    - PM8150 L5A (0.88 V) / L9A (1.2 V) PHY rails remain active from XBL/RPMh proxy-consumer init
+      (QcomPkg provides no PMIC VREG/NPA protocol header in this tree)
     - clocks / GDSC / PHY reset through the Xiaomi ClockDxe (EFI_CLOCK_PROTOCOL, names as in its strings)
     - QMP gen3x1 PHY init      (drivers/phy/qualcomm/phy-qcom-qmp-pcie.c, sm8250 tables, see PhyTable.h)
     - PARF/controller init     (drivers/pci/controller/dwc/pcie-qcom.c, qcom_pcie_init_2_7_0 / 1_9_0 ops)
@@ -171,10 +174,17 @@ STATIC VOID PcieInit (VOID)
   UINTN  Id, i;
   UINT32 Cap, T;
 
-  /* 1. pins: PERST# asserted (low), CLKREQ# = pci_e0, WAKE# input pull-up */
-  Tlmm (79, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* gpio, pull-down, 2 mA, output low */
-  Tlmm (80, 0x3 | (1 << 2), -1);                    /* pci_e0, pull-up */
-  Tlmm (81, 0x3, -1);                               /* gpio input, pull-up */
+  /* 1. pins: hold PERST# low, assert QCA6390 WLAN_EN (gpio20) high + settle, CLKREQ# = pci_e0, WAKE# pull-up.
+     Note: QcomPkg in this tree provides no PMIC regulator/NPA protocol header (only EFIPmicPon.h /
+     EFIPmicVersion.h); PM8150 L5A (0.88 V) and L9A (1.2 V) stay active via XBL/RPMh proxy-consumer. */
+  Tlmm (79, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* gpio79 PERST#: pull-down, 2 mA, output low */
+  Tlmm (20, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* gpio20 WLAN_EN: pull-up, 16 mA, output high */
+  gBS->Stall (25000);                               /* >=20 ms QCA6390 PMU power-on settle */
+  Tlmm (80, 0x3 | (1 << 2), -1);                    /* gpio80 CLKREQ#: pci_e0, pull-up */
+  Tlmm (81, 0x3, -1);                               /* gpio81 WAKE#: gpio input, pull-up */
+  DEBUG ((EFI_D_ERROR, "PcieInit: wlan_en ctl=%08x io=%08x\n",
+          MmioRead32 ((UINTN)(TLMM_NORTH + 0x1000ULL * 20)),
+          MmioRead32 ((UINTN)(TLMM_NORTH + 0x1000ULL * 20 + 4))));
   mSt.Step = 1;
   STOP_IF (1);
 
@@ -363,12 +373,16 @@ PcieInitDxeEntry (
   EFI_STATUS S = gBS->LocateProtocol (&gEfiClockProtocolGuid, NULL, (VOID **)&mClock);
   if (EFI_ERROR (S)) {
     DEBUG ((EFI_D_ERROR, "PcieInit: no clock protocol %r\n", S));
+    SaveStatus ();
     return EFI_SUCCESS;
   }
   PcieInit ();
   if (mSt.Step >= 6) {
     InstallMcfg ();
   }
+  DEBUG ((EFI_D_WARN,
+          "PcieInit: summary step=%u phy=%08x ltssm=%08x lnk=%08x bus1=%08x errs=%08x\n",
+          mSt.Step, mSt.PhyStatus, mSt.Ltssm, mSt.LinkStatus, mSt.Bus1Id, mSt.ClockErrors));
   SaveStatus ();
   return EFI_SUCCESS;
 }

@@ -1,7 +1,15 @@
-name: Build QualcommPEP (SM8250 ARM64)
+name: Build ARM64 Drivers (pipa)
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'drivers/**'
+      - '.github/workflows/qcpep8250-arm64.yml'
+  pull_request:
+    paths:
+      - 'drivers/**'
+      - '.github/workflows/qcpep8250-arm64.yml'
 
 permissions:
   contents: read
@@ -35,33 +43,126 @@ jobs:
           where.exe msbuild
           Write-Host "WDK root: $kits"
 
-      - name: Build QualcommPEP for SM8250 ARM64
+      - name: Build all 5 ARM64 drivers
         shell: pwsh
         run: |
-          $solution = 'drivers\qualcommpep\QualcommPEP\QcPep8250.sln'
-          msbuild $solution /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /v:minimal
-          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed: $LASTEXITCODE" }
-
-      - name: Collect driver package
-        shell: pwsh
-        run: |
-          $root = 'drivers\qualcommpep\QualcommPEP\ARM64'
-          $out = 'artifacts\qcpep-sm8250-arm64'
-          New-Item -ItemType Directory -Force $out | Out-Null
-          $wanted = @('qcpep.sys', 'qcpep8250.inf', 'qcpep.cat')
-          foreach ($name in $wanted) {
-            $found = Get-ChildItem $root -Recurse -File -Filter $name -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $found) { throw "Expected build output missing: $name" }
-            Copy-Item $found.FullName (Join-Path $out $name) -Force
-            Write-Host "$name : $($found.Length) bytes"
+          $targets = @(
+            'drivers\qualcommpep\QualcommPEP\QcPep8250.sln',
+            'drivers\ktz8866\ktz8866.vcxproj',
+            'drivers\nt36532spi\nt36532spi.vcxproj',
+            'drivers\pipapwr\pipapwr.vcxproj',
+            'drivers\pipabt\pipabt.vcxproj'
+          )
+          foreach ($proj in $targets) {
+            Write-Host "=== Building $proj (Release|ARM64) ==="
+            msbuild $proj /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /v:minimal
+            if ($LASTEXITCODE -ne 0) { throw "MSBuild failed for ${proj}: $LASTEXITCODE" }
           }
-          Copy-Item 'drivers\qualcommpep\QualcommPEP\inf\qcpep8250.inx' (Join-Path $out 'qcpep8250.inx')
-          Get-ChildItem $out | Format-Table Name,Length
 
-      - name: Upload ARM64 driver package
+      - name: Stage, generate catalogs, and test-sign driver packages
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $signtool = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object FullName -match '\\x64\\' | Select-Object -Last 1
+          $inf2cat = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue |
+            Where-Object FullName -match '\\x86\\' | Select-Object -Last 1
+          if (-not $inf2cat) {
+            $inf2cat = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue | Select-Object -Last 1
+          }
+          if (-not $signtool) { throw 'signtool.exe not found in WDK bin' }
+
+          $outRoot = 'artifacts\pipa-drivers-arm64'
+          New-Item -ItemType Directory -Force $outRoot | Out-Null
+
+          $certPfx = 'pipa_test_cert.pfx'
+          $certPass = 'pipa'
+          if (-not (Test-Path $certPfx)) {
+            Write-Host 'No repo pipa_test_cert.pfx found; generating ephemeral test-signing certificate.'
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=woa-pipa Test Signing' -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(5)
+            $secPass = ConvertTo-SecureString -String $certPass -Force -AsPlainText
+            $certPfx = Join-Path $outRoot 'pipa_test_cert.pfx'
+            Export-PfxCertificate -Cert $cert -FilePath $certPfx -Password $secPass | Out-Null
+            Export-Certificate -Cert $cert -FilePath (Join-Path $outRoot 'pipa_test_cert.cer') | Out-Null
+          } elseif (Test-Path 'pipa_test_cert.cer') {
+            Copy-Item 'pipa_test_cert.cer' (Join-Path $outRoot 'pipa_test_cert.cer') -Force
+          }
+
+          $drivers = @(
+            @{ Name = 'qcpep8250';  Root = 'drivers\qualcommpep\QualcommPEP\ARM64'; Sys = 'qcpep.sys';      Inf = 'qcpep8250.inf';  Cat = 'qcpep.cat' },
+            @{ Name = 'ktz8866';    Root = 'drivers\ktz8866';                       Sys = 'ktz8866.sys';    Inf = 'ktz8866.inf';    Cat = 'ktz8866.cat' },
+            @{ Name = 'nt36532spi'; Root = 'drivers\nt36532spi';                    Sys = 'nt36532spi.sys'; Inf = 'nt36532spi.inf'; Cat = 'nt36532spi.cat' },
+            @{ Name = 'pipapwr';    Root = 'drivers\pipapwr';                       Sys = 'pipapwr.sys';    Inf = 'pipapwr.inf';    Cat = 'pipapwr.cat' },
+            @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' }
+          )
+
+          foreach ($d in $drivers) {
+            $pkgDir = Join-Path $outRoot $d.Name
+            New-Item -ItemType Directory -Force $pkgDir | Out-Null
+
+            foreach ($fileName in @($d.Sys, $d.Inf)) {
+              $found = Get-ChildItem $d.Root -Recurse -File -Filter $fileName -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'ARM64' -and $_.FullName -notmatch '\\obj\\' } |
+                Select-Object -First 1
+              if (-not $found) {
+                $found = Get-ChildItem $d.Root -Recurse -File -Filter $fileName -ErrorAction SilentlyContinue | Select-Object -First 1
+              }
+              if (-not $found) { throw "Missing build output $fileName under $($d.Root)" }
+              Copy-Item $found.FullName (Join-Path $pkgDir $fileName) -Force
+            }
+
+            $catFound = Get-ChildItem $d.Root -Recurse -File -Filter $d.Cat -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'ARM64' } | Select-Object -First 1
+            if ($catFound) {
+              Copy-Item $catFound.FullName (Join-Path $pkgDir $d.Cat) -Force
+            } elseif ($inf2cat) {
+              Write-Host "Running Inf2Cat for $($d.Name)..."
+              & $inf2cat.FullName "/driver:$((Resolve-Path $pkgDir).Path)" /os:10_VB_ARM64 /uselocaltime
+              if ($LASTEXITCODE -ne 0) {
+                Write-Host "Retrying Inf2Cat with 10_RS5_ARM64 for $($d.Name)..."
+                & $inf2cat.FullName "/driver:$((Resolve-Path $pkgDir).Path)" /os:10_RS5_ARM64 /uselocaltime
+                if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for $($d.Name): $LASTEXITCODE" }
+              }
+            }
+
+            $catPath = Join-Path $pkgDir $d.Cat
+            if (-not (Test-Path $catPath)) {
+              $anyCat = Get-ChildItem $pkgDir -Filter '*.cat' | Select-Object -First 1
+              if (-not $anyCat) { throw "Expected catalog file missing for $($d.Name)" }
+              $catPath = $anyCat.FullName
+            }
+
+            foreach ($signTarget in @((Join-Path $pkgDir $d.Sys), $catPath)) {
+              & $signtool.FullName sign /fd sha256 /f $certPfx /p $certPass $signTarget
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed on ${signTarget}: $LASTEXITCODE" }
+            }
+            Write-Host "=== Staged $($d.Name) ==="
+            Get-ChildItem $pkgDir | Format-Table Name,Length
+          }
+
+          $artifactFiles = Get-ChildItem $outRoot -Recurse -File |
+            Where-Object { $_.Name -notin @('MD5SUMS.txt', 'SHA256SUMS.txt') } |
+            Sort-Object FullName
+          $rootFull = (Resolve-Path $outRoot).Path.TrimEnd('\', '/') + '\'
+          $md5Lines = foreach ($f in $artifactFiles) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm MD5).Hash.ToLowerInvariant()
+            $rel = $f.FullName.Substring($rootFull.Length).Replace('\', '/')
+            "$h  $rel"
+          }
+          $shaLines = foreach ($f in $artifactFiles) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $rel = $f.FullName.Substring($rootFull.Length).Replace('\', '/')
+            "$h  $rel"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $outRoot 'MD5SUMS.txt'), [string[]]$md5Lines)
+          [System.IO.File]::WriteAllLines((Join-Path $outRoot 'SHA256SUMS.txt'), [string[]]$shaLines)
+          Write-Host "=== Checksums (SHA256SUMS.txt) ==="
+          Get-Content (Join-Path $outRoot 'SHA256SUMS.txt')
+
+      - name: Upload signed ARM64 driver packages
         uses: actions/upload-artifact@v4
         with:
-          name: qcpep-sm8250-arm64
-          path: artifacts/qcpep-sm8250-arm64/
+          name: pipa-drivers-arm64
+          path: artifacts/pipa-drivers-arm64/
           if-no-files-found: error
           retention-days: 14

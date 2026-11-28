@@ -1,0 +1,111 @@
+name: Build pipa UEFI (Mu-Silicium)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'uefi/**'
+      - 'acpi/**'
+      - '.github/workflows/build-uefi.yml'
+  pull_request:
+    paths:
+      - 'uefi/**'
+      - 'acpi/**'
+      - '.github/workflows/build-uefi.yml'
+
+permissions:
+  contents: read
+
+env:
+  MU_SILICIUM_COMMIT: fb4efb37b4ac289ce83ad94c7acb73defb87955c
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out woa-pipa
+        uses: actions/checkout@v4
+
+      - name: Clone Mu-Silicium at pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          MU_DIR="${RUNNER_TEMP}/Mu-Silicium"
+          git clone https://github.com/Project-Silicium/Mu-Silicium.git "$MU_DIR"
+          cd "$MU_DIR"
+          git checkout "$MU_SILICIUM_COMMIT"
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+
+      - name: Apply pipa patches, drivers, and pipa_k ACPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          MU_DIR="${RUNNER_TEMP}/Mu-Silicium"
+          cd "$MU_DIR"
+          git apply "$GITHUB_WORKSPACE"/uefi/patches/*.patch
+          mkdir -p Platforms/Xiaomi/pipaPkg/Drivers/PcieInitDxe
+          cp -r "$GITHUB_WORKSPACE"/uefi/PcieInitDxe/* Platforms/Xiaomi/pipaPkg/Drivers/PcieInitDxe/
+          mkdir -p Platforms/Xiaomi/pipaPkg/Drivers/AutoMassStorageDxe
+          cp -r "$GITHUB_WORKSPACE"/uefi/AutoMassStorageDxe/* Platforms/Xiaomi/pipaPkg/Drivers/AutoMassStorageDxe/
+          mkdir -p Silicium-ACPI/Platforms/Xiaomi/pipa_k
+          python3 -B "$GITHUB_WORKSPACE/acpi/make_pipa_k.py" \
+            Silicium-ACPI/Platforms/Xiaomi/pipa/DSDT.aml \
+            Silicium-ACPI/Platforms/Xiaomi/pipa_k/DSDT.aml \
+            --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
+            --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
+            --pipa-bt --pipa-btpwr --pipa-bt-own --pipa-wpwr \
+            --pipa-gpu --pipa-pcie --pcie-nopep
+          cp "$GITHUB_WORKSPACE/acpi/pipa_k/AcpiTables.inf" Silicium-ACPI/Platforms/Xiaomi/pipa_k/
+
+      - name: Install Mu-Silicium build environment
+        shell: bash
+        env:
+          CI_BUILD: "true"
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/Mu-Silicium"
+          bash ./setup_env.sh -p apt
+
+      - name: Build pipa UEFI variants (qpep8250, pcie-dbg, automsc)
+        shell: bash
+        env:
+          CLANGPDB_AARCH64_PREFIX: aarch64-linux-gnu-
+        run: |
+          set -euo pipefail
+          MU_DIR="${RUNNER_TEMP}/Mu-Silicium"
+          OUT_DIR="$GITHUB_WORKSPACE/artifacts/pipa-uefi"
+          mkdir -p "$OUT_DIR"
+          cd "$MU_DIR"
+
+          # 1. Production RELEASE image (QualcommPEP + GPU + BT + Touch + Backlight + PCIe0)
+          python3 build_uefi.py -d pipa -r RELEASE -c
+          mv Mu-pipa.img "$OUT_DIR/Mu-pipa-qpep8250.img"
+
+          # 2. PCIe / DXE DEBUG image (on-screen PcieInitDxe + DXE log output)
+          python3 build_uefi.py -d pipa -r DEBUG -c
+          mv Mu-pipa.img "$OUT_DIR/Mu-pipa-pcie-dbg.img"
+
+          # 3. AutoMassStorage RELEASE image (exports UFS LUN0 over USB MSC on ReadyToBoot)
+          sed -i 's/^\([[:space:]]*AUTO_MASS_STORAGE[[:space:]]*=[[:space:]]*\)0/\11/' Platforms/Xiaomi/pipaPkg/pipa.dsc
+          grep -q 'AUTO_MASS_STORAGE *= *1' Platforms/Xiaomi/pipaPkg/pipa.dsc
+          python3 build_uefi.py -d pipa -r RELEASE -c
+          mv Mu-pipa.img "$OUT_DIR/Mu-pipa-automsc.img"
+          sed -i 's/^\([[:space:]]*AUTO_MASS_STORAGE[[:space:]]*=[[:space:]]*\)1/\10/' Platforms/Xiaomi/pipaPkg/pipa.dsc
+
+          cp Silicium-ACPI/Platforms/Xiaomi/pipa_k/DSDT.aml "$OUT_DIR/pipa_k-DSDT.aml"
+          (
+            cd "$OUT_DIR"
+            md5sum Mu-pipa-qpep8250.img Mu-pipa-pcie-dbg.img Mu-pipa-automsc.img pipa_k-DSDT.aml > MD5SUMS.txt
+            sha256sum Mu-pipa-qpep8250.img Mu-pipa-pcie-dbg.img Mu-pipa-automsc.img pipa_k-DSDT.aml > SHA256SUMS.txt
+          )
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/MD5SUMS.txt"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Upload pipa UEFI images
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-uefi-images
+          path: artifacts/pipa-uefi/
+          if-no-files-found: error
+          retention-days: 14

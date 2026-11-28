@@ -1,4 +1,5 @@
-## Claude: pipa DSDT with Kona-BSP HIDs (QCOM05xx -> QCOM25xx byte patch, checksum fixed) + Kona CSRT
+## pipa DSDT with Kona-BSP HIDs (QCOM05xx -> QCOM25xx byte patch, checksum fixed) + Kona CSRT/IORT
+## Static Kona/MCFG.aml is omitted to prevent NoC hangs on unpowered PCIe1/PCIe2; PcieInitDxe installs Segment 0 MCFG dynamically.
 [Defines]
   INF_VERSION                    = 0x00010005
   BASE_NAME                      = AcpiTables
@@ -14,4 +15,5 @@
   ASL|Kona/DBG2.aml
   ASL|Kona/FACP.aml
   ASL|Kona/GTDT.aml
+  ASL|Kona/IORT.aml
   ASL|Kona/PPTT.aml

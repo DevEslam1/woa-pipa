@@ -9,6 +9,7 @@ const char* const platform_rail_names[] = {
     "PPP_RESOURCE_ID_CXO_BUFFERS_BBCLK2_A",
     "PPP_RESOURCE_ID_LDO11_C",
     "PPP_RESOURCE_ID_LDO12_A",
+    "PPP_RESOURCE_ID_LDO16_A",
     "PPP_RESOURCE_ID_LDO17_A",
     "PPP_RESOURCE_ID_LDO18_A",
     "PPP_RESOURCE_ID_LDO1_A",

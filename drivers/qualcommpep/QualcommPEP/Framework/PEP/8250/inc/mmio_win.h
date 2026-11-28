@@ -20,6 +20,7 @@ typedef struct mmio {
     mmio_window_t gpucc;
     mmio_window_t tcsr;
     mmio_window_t dispcc, disp_crm, disp_crm_common;
+    mmio_window_t videocc;
     mmio_window_t tlmm;
     mmio_window_t rsc;
 } mmio_t;

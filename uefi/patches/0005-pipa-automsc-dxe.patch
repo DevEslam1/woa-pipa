@@ -1,0 +1,35 @@
+diff --git a/Platforms/Xiaomi/pipaPkg/pipa.dsc b/Platforms/Xiaomi/pipaPkg/pipa.dsc
+index e9ecd6a..64d8418 100644
+--- a/Platforms/Xiaomi/pipaPkg/pipa.dsc
++++ b/Platforms/Xiaomi/pipaPkg/pipa.dsc
+@@ -24,6 +24,7 @@
+   SKUID_IDENTIFIER               = DEFAULT
+   FLASH_DEFINITION               = pipaPkg/pipa.fdf
+   USE_CUSTOM_DISPLAY_DRIVER      = 0
++  AUTO_MASS_STORAGE              = 0
+ 
+   #
+   # 0 = SM8250
+@@ -83,3 +84,7 @@
+   # ACPI Tables
+   #
+   pipa/AcpiTables.inf
++
++!if $(AUTO_MASS_STORAGE) == 1
++  pipaPkg/Drivers/AutoMassStorageDxe/AutoMassStorageDxe.inf
++!endif
+diff --git a/Platforms/Xiaomi/pipaPkg/pipa.fdf b/Platforms/Xiaomi/pipaPkg/pipa.fdf
+index fed81cd..5a8d4c7 100644
+--- a/Platforms/Xiaomi/pipaPkg/pipa.fdf
++++ b/Platforms/Xiaomi/pipaPkg/pipa.fdf
+@@ -106,6 +106,10 @@ READ_LOCK_STATUS   = TRUE
+ 
+   !include QcomPkg/Extra.fdf.inc
+ 
++!if $(AUTO_MASS_STORAGE) == 1
++  INF pipaPkg/Drivers/AutoMassStorageDxe/AutoMassStorageDxe.inf
++!endif
++
+ [FV.FVMAIN_COMPACT]
+ FvAlignment        = 8
+ ERASE_POLARITY     = 1

@@ -23,7 +23,16 @@ edits, but every HID was renamed QCOM25xx -> QCOM05xx, so no WOA-Project Kona BS
      (PEP0 PPPP 61->57, PRRP 33->27, 6 camera CPXC packages). qcpep fails parsing PPRR with
      STATUS_ACPI_INVALID_DATA (0xC014000F). Fixes the NumElements bytes.
 
-Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-wpwr]
+  (--pcie-nopep) renames the three PEP config entries for "\\_SB.PCI0" to "\\_SB.PCIZ"
+     so PEP does not power-manage PCIe0 (keeps UEFI-configured root complex / ECAM alive).
+
+  (--pipa-gpu) Fixes SC8180X/SM8150 physical bases in \\_SB.GPU0._CRS (ABUF/BBUF: KGSL 3D0
+     0x02C00000->0x03D00000, GMU 0x02C60000->0x03D60000, GPU_CC 0x02C90000->0x03D90000,
+     ABUF PDC 0x0B280000->0x0B290000 & 0x0B480000->0x0B490000) and repoints PEP0 GPU0
+     DISPLAY (Component 0) FSTATE 1 TLMMGPIO pin 0x08 -> 0x42 (pipa gpio66 sde_te/mdp_vsync)
+     to protect Touch SPI (GPIO 8-11).
+
+Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu]
 """
 import sys, re
 
@@ -276,6 +285,98 @@ def main():
                 m = re.search(rb'\x0a\x24', bytes(d[t:t + 16]))
                 if m: d[t + m.start() + 1] = 80; n += 1
         print(f'pipa pcie: PCI0 _DEP QPPX -> PEP0, {n} PEP TLMM gpio36 -> gpio80')
+    if '--pcie-nopep' in sys.argv:
+        old, new = b'\\_SB.PCI0\x00', b'\\_SB.PCIZ\x00'
+        cnt = bytes(d).count(old)
+        assert cnt == 3, f'unexpected DSDT (PCI0 PEP count={cnt})'
+        d = bytearray(bytes(d).replace(old, new))
+        print('PCI0 removed from PEP config (3 entries -> \\_SB.PCIZ)')
+    if '--pipa-gpu' in sys.argv:
+        # 1. Fix SC8180X/SM8150 physical bases in \_SB.GPU0._CRS (ABUF & BBUF) for SM8250:
+        #    KGSL 3D0 0x03D00000, GMU 0x03D60000, GPU_CC 0x03D90000, PDC cfg/seq 0x0B290000/0x0B490000.
+        #    (AINF/BINF resource order, ENGS/EBUF topology, and PMCL P004 670 MHz OPP are already valid.)
+        # 2. Repoint PEP0 GPU0 DISPLAY (Component 0) FSTATE 1 TLMMGPIO pin 0x08 -> 0x42 (pipa gpio66
+        #    sde_te/mdp_vsync per vendor_boot_01.dts & mainline dts) to protect Touch SPI (GPIO 8-11).
+        import struct
+        b = bytes(d)
+        sig = b'GPU0\x08_HID\rQCOM253A\x00'
+        assert b.count(sig) == 1, 'GPU0 device'
+        dev_name = b.index(sig)
+        op_pos = pkg_start = None
+        for nlen in range(1, 5):
+            p = dev_name - nlen - 2
+            if p >= 0 and b[p] == 0x5B and b[p + 1] == 0x82 and (b[p + 2] >> 6) == nlen - 1:
+                op_pos = p
+                pkg_start = p + 2
+                break
+        assert op_pos is not None, 'GPU0 DeviceOp'
+        b0 = b[pkg_start]
+        nfollow = b0 >> 6
+        if nfollow == 0:
+            pkglen = b0 & 0x3F
+        else:
+            pkglen = b0 & 0x0F
+            for idx in range(nfollow):
+                pkglen |= b[pkg_start + 1 + idx] << (4 + 8 * idx)
+        gpu_end = pkg_start + pkglen
+        assert gpu_end <= len(d), 'GPU0 PkgLength'
+        gpu_slice = b[op_pos:gpu_end]
+        gpu_bases = (
+            (0x02C00000, 0x03D00000, 0x0003F010, 2, 'KGSL 3D0'),
+            (0x02C60000, 0x03D60000, 0x0003F000, 2, 'GMU'),
+            (0x02C90000, 0x03D90000, 0x00009000, 2, 'GPU_CC'),
+            (0x0B280000, 0x0B290000, 0x0000FFFF, 1, 'PDC_CFG (ABUF)'),
+            (0x0B480000, 0x0B490000, 0x00010000, 1, 'PDC_SEQ (ABUF)'),
+        )
+        patched_bases = 0
+        for old_base, new_base, expected_len, expected_cnt, label in gpu_bases:
+            old_le = struct.pack('<I', old_base)
+            new_le = struct.pack('<I', new_base)
+            desc_old = b'\x86\x09\x00\x01' + old_le + struct.pack('<I', expected_len)
+            assert gpu_slice.count(old_le) == expected_cnt, f'GPU0 {label} base count {gpu_slice.count(old_le)}'
+            assert gpu_slice.count(desc_old) == expected_cnt, f'GPU0 {label} Memory32Fixed count'
+            pos = op_pos
+            for _ in range(expected_cnt):
+                hit = bytes(d).find(desc_old, pos, gpu_end)
+                assert hit >= 0, f'GPU0 {label} hit'
+                d[hit + 4:hit + 8] = new_le
+                pos = hit + len(desc_old)
+                patched_bases += 1
+        assert patched_bases == 8
+        assert bytes(d[op_pos:gpu_end]).count(struct.pack('<I', 0x0B290000)) == 2
+        assert bytes(d[op_pos:gpu_end]).count(struct.pack('<I', 0x0B490000)) == 2
+
+        sde_te_gpio = 66  # 0x42 (gpio66 mdp_vsync)
+        assert sde_te_gpio not in (8, 9, 10, 11, 36)
+        pep_gpu_pat = b'\rDEVICE\x00\r\\_SB.GPU0\x00'
+        pos = 0
+        comp0_slices = []
+        other_tlmm = 0
+        while True:
+            k = b.find(pep_gpu_pat, pos, op_pos)
+            if k < 0:
+                break
+            nxt = b.find(b'\rDEVICE\x00', k + len(pep_gpu_pat), op_pos)
+            end = nxt if nxt > 0 else op_pos
+            comp_off = b.find(b'\rCOMPONENT\x00', k, k + 64)
+            assert comp_off > 0, f'PEP0 GPU0 COMPONENT at {k:#x}'
+            if b[comp_off + 11] == 0x00:
+                comp0_slices.append((k, end))
+            else:
+                other_tlmm += b.count(b'TLMMGPIO\x00', k, end)
+            pos = k + 1
+        assert len(comp0_slices) == 1 and other_tlmm == 0, f'PEP0 GPU0 comp0={len(comp0_slices)} other_tlmm={other_tlmm}'
+        c0_start, c0_end = comp0_slices[0]
+        tlmm_pat = b'TLMMGPIO\x00\x12\x09\x06\x0a\x08\x01'
+        assert b.count(b'TLMMGPIO\x00', c0_start, c0_end) == 2, 'PEP0 GPU0 DISPLAY TLMMGPIO count'
+        assert b.count(tlmm_pat, c0_start, c0_end) == 2, 'PEP0 GPU0 DISPLAY TLMMGPIO pin 0x08 count'
+        t = c0_start
+        for _ in range(2):
+            hit = bytes(d).find(tlmm_pat, t, c0_end)
+            assert hit >= 0
+            d[hit + 13] = sde_te_gpio
+            t = hit + len(tlmm_pat)
+        print(f'pipa gpu: GPU0 _CRS SM8250 bases ({patched_bases} edits); PEP0 DISPLAY TLMMGPIO 0x08 -> {sde_te_gpio:#x} (x2)')
     if '--pipa-bklt' in sys.argv:
         # Append Scope(\\_SB){Device(BKLT) _HID PIPA8866, I2C 0x11 @400k on \\_SB.IC10} (KTZ8866 backlight).
         # AML compiled from acpi/pipa_bklt.asl; top-level terms may be appended to a DSDT.

@@ -18,11 +18,11 @@ const char clock_ufs_enable[] = "/fs/gcc_ufs_phy_gdsc/enable";
 
 static const clock_window_t windows[CLOCK_CTL_COUNT] = {
     {GCC_WINDOW_PHYS, 0u, GCC_WINDOW_BYTES},
-    /* only the HLOS SMMU vote register is mapped here. */
-    /* SM8250: GPUCC SMMU vote and TCSR clkref are not used (no table entries). */
-    {0u, 0u, 0u},
+    /* SM8250: GPUCC @ 0x03D90000 (keeps clear of KGSL SMMU1 @ 0x03DA0000). */
+    {UINT64_C(0x03D90000), 0u, 0xA000u},
     {UINT64_C(0x0AF00000), 0u, 0x10000u},
     {0u, 0u, 0u},
+    {UINT64_C(0x0ABF0000), 0u, 0x10000u},
 };
 
 const clock_window_t* clock_window_get(uint32_t controller)
@@ -42,6 +42,15 @@ int clock_window_offset(uint32_t controller, uint32_t offset, uint32_t* relative
 
 static const clock_config_rule_t config_rules[] = {
     {clock_ufs_ice, UFS_ICE_CONFIG_FORCE_ON, UFS_ICE_CORE_CBCR, UFS_ICE_FORCE_MEM_CORE},
+#if defined(PEP_TARGET_8250)
+    /* SM8250 VIDEOCC mem/periph force selectors (0x12=memcoreenable, 0x14=periforceon). */
+    {"video_cc_mvs0_core_clk", 0x12u, 0xD34u, 0u},
+    {"video_cc_mvs0_core_clk", 0x14u, 0xD34u, 0u},
+    {"video_cc_mvs1_core_clk", 0x12u, 0xDF4u, 0u},
+    {"video_cc_mvs1_core_clk", 0x14u, 0xDF4u, 0u},
+    {"video_cc_mvsc_core_clk", 0x12u, 0xC34u, 0u},
+    {"video_cc_mvsc_core_clk", 0x14u, 0xC34u, 0u},
+#endif
 };
 
 static const char* const probe_clocks[] = {

@@ -1,0 +1,9 @@
+# Phase 3: GPU0 _DEP dependency drivers for Qualcomm Adreno 650 / Display / Venus on pipa
+SOC\System\SCM
+SOC\ResetPower\ResetProtectionEnabler
+SOC\TrEE
+SOC\System\CacheController
+SOC\HexagonLoader
+SOC\IOMMU
+SOC\SMMU
+Subsystems\CombinedSubsystem

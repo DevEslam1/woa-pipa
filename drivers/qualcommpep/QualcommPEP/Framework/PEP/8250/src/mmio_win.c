@@ -67,6 +67,7 @@ VOID mmio_unmap(_Inout_ mmio_t* mmio)
         return;
     unmap_one(&mmio->rsc);
     unmap_one(&mmio->tlmm);
+    unmap_one(&mmio->videocc);
     unmap_one(&mmio->disp_crm_common);
     unmap_one(&mmio->disp_crm);
     unmap_one(&mmio->dispcc);
@@ -83,8 +84,9 @@ static VOID map_gpucc_vote(mmio_t* mmio)
     if (!window)
         return;
     status = map_one(&mmio->gpucc, window->physical, window->bytes, PAGE_READWRITE | PAGE_NOCACHE);
+    /* Verify gpu_cc_cxo_aon_clk CBCR (0x1004) stability on SM8250 GPUCC. */
     if (NT_SUCCESS(status) &&
-        (!mmio_read32(&mmio->gpucc, 0u, &a) || !mmio_read32(&mmio->gpucc, 0u, &b) ||
+        (!mmio_read32(&mmio->gpucc, 0x1004u, &a) || !mmio_read32(&mmio->gpucc, 0x1004u, &b) ||
          a == MAXULONG || b == MAXULONG || ((a ^ b) & CBCR_CLK_ENABLE)))
         status = STATUS_DEVICE_HARDWARE_ERROR;
     if (!NT_SUCCESS(status)) {
@@ -110,7 +112,7 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     if (mmio->gcc.base || mmio->tlmm.base || mmio->gpucc.base || mmio->tcsr.base || mmio->dispcc.base ||
-        mmio->disp_crm.base || mmio->disp_crm_common.base)
+        mmio->disp_crm.base || mmio->disp_crm_common.base || mmio->videocc.base)
         return STATUS_DEVICE_BUSY;
     /* never disturb the separate RSC d0 mapping. */
 
@@ -155,6 +157,15 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
             (void)mmio_read32(&mmio->gcc, 0x52008u, &v8);
             (void)mmio_read32(&mmio->gcc, 0x52010u, &v10);
         }
+        /* Ensure gcc_gpu_gpll0_clk_src (bit 15) and gcc_gpu_gpll0_div_clk_src (bit 16) are
+         * enabled in GCC_APCS_CLOCK_BRANCH_ENA_VOTE (0x52000) for GPUCC GMU RCG switching. */
+        {
+            ULONG v0 = 0;
+            if (mmio_read32(&mmio->gcc, 0x52000u, &v0)) {
+                (void)mmio_write32(&mmio->gcc, 0x52000u, v0 | (1u << 15) | (1u << 16));
+                (void)mmio_read32(&mmio->gcc, 0x52000u, &v0);
+            }
+        }
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: QUP votes 52008=%08lX 52010=%08lX\n", v8, v10);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK, "clock: QUP wrapper votes 52008=%08lX 52010=%08lX",
                     v8, v10);
@@ -174,17 +185,15 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
         NTSTATUS display = window ? map_one(&mmio->dispcc, window->physical, window->bytes,
                                             PAGE_READWRITE | PAGE_NOCACHE)
                                   : STATUS_NOT_FOUND;
-#if defined(PEP_TARGET_8250)
-        /* SM8250 has no display CESTA/CRM: leave dispcc unmapped so dispcc_probe() fails closed. */
-        if (NT_SUCCESS(display))
-            display = STATUS_NOT_SUPPORTED;
-#endif
+#if !defined(PEP_TARGET_8250)
+        /* SM8250 has no display CESTA/CRM; 8845 requires DISP_CRM and DISP_CRM_COMMON. */
         if (NT_SUCCESS(display))
             display = map_one(&mmio->disp_crm, DISP_CRM_PHYS, DISP_CRM_BYTES,
                               PAGE_READWRITE | PAGE_NOCACHE);
         if (NT_SUCCESS(display))
             display = map_one(&mmio->disp_crm_common, DISP_CRM_COMMON_PHYS, DISP_CRM_COMMON_BYTES,
                               PAGE_READWRITE | PAGE_NOCACHE);
+#endif
         if (!NT_SUCCESS(display)) {
             unmap_one(&mmio->disp_crm_common);
             unmap_one(&mmio->disp_crm);
@@ -192,6 +201,27 @@ NTSTATUS mmio_d0_map_peripherals(_Inout_ mmio_t* mmio)
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK,
                         "clock: display mapping unavailable status=%08X", display);
         }
+    }
+    {
+        const clock_window_t* window = clock_window_get(CLOCK_CTL_VIDEOCC);
+        NTSTATUS video = window ? map_one(&mmio->videocc, window->physical, window->bytes,
+                                          PAGE_READWRITE | PAGE_NOCACHE)
+                                : STATUS_NOT_FOUND;
+        if (NT_SUCCESS(video)) {
+            ULONG a = 0u, b = 0u;
+            if (!mmio_read32(&mmio->videocc, 0xEECu, &a) ||
+                !mmio_read32(&mmio->videocc, 0xEECu, &b) || a == MAXULONG || b == MAXULONG ||
+                ((a ^ b) & CBCR_CLK_ENABLE)) {
+                unmap_one(&mmio->videocc);
+                video = STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
+        if (!NT_SUCCESS(video))
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK,
+                        "clock: VIDEOCC mapping unavailable status=%08X", video);
+        else
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CLOCK,
+                        "clock: VIDEOCC mapped physical=%llX", window->physical);
     }
     return STATUS_SUCCESS;
 rollback:
@@ -204,6 +234,7 @@ VOID mmio_d0_unmap_peripherals(_Inout_ mmio_t* mmio)
     if (!mmio)
         return;
     unmap_one(&mmio->tlmm);
+    unmap_one(&mmio->videocc);
     unmap_one(&mmio->disp_crm_common);
     unmap_one(&mmio->disp_crm);
     unmap_one(&mmio->dispcc);

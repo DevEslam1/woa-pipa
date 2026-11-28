@@ -1,181 +1,156 @@
-# Windows 11 ARM64 installation guide — Xiaomi Pad 6 (pipa)
+# Windows 11 ARM64 Installation Guide — Xiaomi Pad 6 (`pipa`)
 
-> **Status: preparation guide, not a one-tap installer.** This document describes the repository's current workflow and clearly marks the parts that are not yet usable from the tablet alone. Do not start partitioning until the preflight and backup requirements below are met.
+This guide covers end-to-end deployment of **Windows 11 Pro ARM64** on **Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250-AC)** across all **128 GB, 256 GB, and 512 GB** storage variants using either:
 
-## 1. Scope and current limitations
+1. **Pad-only / Linux-host installation** ([`scripts/linux/`](../scripts/linux/README.md)) over USB Mass Storage (`AutoMassStorageDxe` or `msc_sda.sh`), without requiring a Windows PC.
+2. **Windows-host installation** ([`scripts/windows/`](../scripts/windows/)) using `pipa_disk_lib.ps1`, `phase2_install.ps1`, `phase5_drivers.ps1`, and `phase11_gpu_stack.ps1`.
 
-Target: Xiaomi Pad 6 (**pipa**, Snapdragon 870 / SM8250-AC), Windows 11 ARM64, Project Silicium Mu-Silicium UEFI and the WOA-Project Kona BSP.
+For Adreno 650 GPU, MDSS Display, and Venus video bring-up after base Windows installation, see [`docs/GPU_BRINGUP_GUIDE.md`](GPU_BRINGUP_GUIDE.md).
 
-The scripts currently in `scripts/windows/` are **Windows-host scripts**. They expect a separate Windows PC with ADB/Fastboot, DISM, DiskPart, registry tools and the Windows ADK/servicing tools available. They are not Termux scripts.
+---
 
-The repository does **not yet provide a complete Pad-only installation path**. GitHub Actions can build supported source projects, but it does not by itself deploy a WIM to the tablet, create the ESP, flash UEFI or install Windows. A tablet-only workflow still needs to be implemented and tested.
+## 1. Mandatory Safety Rules
 
-The existing scripts also contain fixed assumptions for one particular storage layout. They must not be run against a different partition map.
+1. **Never permanently flash an untested UEFI image.** Always test first with:
+   ```sh
+   fastboot boot Mu-pipa-qpep8250.img
+   ```
+2. **Never accept Windows "Initialize Disk" or "Format" prompts** when exporting the tablet's UFS storage over USB Mass Storage.
+3. **Never touch protected Qualcomm/Android partitions** (`persist`, `persistbak`, `modem_a`/`b`, `modemst1`/`2`, `fsc`, `fsg`, `boot_a`/`b`, `xbl*`, `abl*`, `super`, `misc`, `metadata`, `frp`, `keystore`). Only `userdata` (during initial partitioning) and the created `esp` + `win` partitions are modified.
+4. **Never install `PPMSettings-8250Profiles.wd.ppkg`** or incompatible Kona BSP drivers (`qcspi8250`, `qcwlan8250`, `qcuart8250`, `qcbtfmuart8250`).
+5. **Never commit proprietary files** (`.wim`, `.img`, `.mbn`, `.sys`, `.cat`, `.pfx`, `.cer`, touch/BT firmware, or Kona BSP drivers) into `woa-pipa/`. Keep them outside the repository (e.g. under a local `artifacts/`, `staged_drivers/`, `kona_bsp/`, or `pipa_firmware/` workspace directory).
 
-## 2. Read these files first
+---
 
-- [Project overview](../README.md)
-- [UEFI build instructions](../uefi/BUILD.md)
-- [Hardware and bring-up status](STATUS_LOG.md)
-- [Qualcomm PEP findings](PEP_FINDINGS.md)
-- [Development roadmap](ROADMAP.md)
-- [Windows host scripts](../scripts/windows/)
+## 2. Dynamic 128 GB / 256 GB / 512 GB Storage Layout
 
-## 3. Requirements
+Xiaomi Pad 6 (`pipa`) UFS 3.1 LUN0 (`/dev/block/sda`) always uses **4096-byte logical and physical sectors** with a **GPT** partition table, regardless of whether the device is a **128 GB**, **256 GB**, or **512 GB** model.
 
-### Tablet
+Previously, `scripts/windows/` hardcoded 256 GB constants (`253461790720` bytes total, `p34`/`p35`, `241330814976` bytes Windows size). Both the Linux installer and refactored Windows scripts (`pipa_disk_lib.ps1`) now resolve partitions **dynamically**:
 
-- Xiaomi Pad 6 (pipa), bootloader unlocked.
-- Working Android/recovery environment with root or a recovery shell.
-- A known-good way to enter fastboot and recovery.
-- Enough free storage for backups and Windows deployment files.
-- A complete, verified backup of critical partitions and a tested restore route.
+- **Disk detection**: Matches USB 4096-byte logical-sector GPT disks within 128/256/512 GB UFS bounds (`95 GB .. 600 GB`) whose raw GPT contains Xiaomi/Qualcomm UFS signature partitions (`persist`/`super`/`misc`).
+- **Partition lookup**: Resolves `esp` and `win` dynamically by **GPT partition name** (`esp` / `win`) and GPT type GUID (`c12a7328-f81f-11d2-ba4b-00a0c93ec93b` for ESP, `ebd0a0a2-b9e5-4433-87c0-68b6b72699c7` for Windows), matching the Windows `PartitionNumber` by byte offset rather than assuming slot `34` or `35`.
+- **1 MiB alignment**: New `esp` (`>= 260 MiB` for 4K FAT32, default `1024 MiB`) and `win` (`>= 20 GiB`) partitions are aligned to `1 MiB` (`256 x 4096`-byte sectors).
 
-### Windows host (for the current scripts)
+| Storage Variant | Typical LUN0 (`sda`) Size | Recommended `esp` | `win` (Single-OS `replace-userdata`) | `win` (Dual-Boot `split-userdata`) |
+|---|---:|---:|---:|---:|
+| **128 GB** | ~115–125 GB | `512`–`1024 MiB` FAT32 | Remainder (~104–112 GiB) | e.g. `48–64 GiB` (keep `>= 8 GiB` `userdata`) |
+| **256 GB** | ~253.46 GB (`236.05 GiB`) | `1024 MiB` FAT32 | Remainder (~224.7 GiB) | e.g. `96–128 GiB` |
+| **512 GB** | ~490–510 GB | `1024 MiB` FAT32 | Remainder (~455–475 GiB) | e.g. `192–256 GiB` |
 
-- Windows 10/11 PC with administrator rights.
-- ADB and Fastboot at `C:\platform-tools\`.
-- DISM, DiskPart, BCDEdit and Registry tools.
-- Windows 11 ARM64 image exported as `install_pro.wim`.
-- The WOA Kona BSP extracted so its `Drivers` directory is available.
-- A compatible pipa Mu-Silicium UEFI image built using [uefi/BUILD.md](../uefi/BUILD.md).
+> **Note:** Legacy diagnostic/utility scripts not part of the core install/driver/GPU pipeline (such as `phase4_collect.ps1`, `phase4b_uefi_msc.ps1`, `phase4c_dump.ps1`, `phase5_undo2.ps1`, and `phase9_kdnet.ps1`) still retain 256 GB checks unless explicitly updated for your partition layout.
 
-**No-PC users:** stop here for now. The current install scripts cannot be run directly in Termux. Do not try to execute the PowerShell scripts through a Linux compatibility layer or substitute random Android partition commands. Wait until a separately documented and tested tablet-only installer is available.
+---
 
-## 4. Understand the storage layout before changing anything
+## 3. Prerequisites & CI Artifacts
 
-The current `phase2_install.ps1` is hard-coded for this layout:
+### 3.1 Build or Download UEFI & Drivers from GitHub Actions
 
-| Partition | Number | Expected size | Use |
-|---|---:|---:|---|
-| ESP | 34 | 1 GiB | FAT32 UEFI system partition |
-| Windows | 35 | 224.7 GiB | NTFS Windows partition |
+1. **UEFI images (`pipa-uefi-images`)** from [`.github/workflows/build-uefi.yml`](../.github/workflows/build-uefi.yml) (see [`uefi/BUILD.md`](../uefi/BUILD.md)):
+   - `Mu-pipa-qpep8250.img` — Production `RELEASE` image (`QualcommPEP`, GPU, BT, Touch, Backlight, `PcieInitDxe` + `--pcie-nopep`).
+   - `Mu-pipa-pcie-dbg.img` — `DEBUG` build with on-screen framebuffer `PcieInit`/DXE logs.
+   - `Mu-pipa-automsc.img` — `AutoMassStorageDxe` installer/recovery image (exports UFS LUN0 over USB Mass Storage on `ReadyToBoot`; Volume Up reboots).
+   - `pipa_k-DSDT.aml`, `MD5SUMS.txt`, `SHA256SUMS.txt`.
+2. **ARM64 test-signed drivers (`pipa-drivers-arm64`)** from [`.github/workflows/qcpep8250-arm64.yml`](../.github/workflows/qcpep8250-arm64.yml):
+   - `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`)
+   - `ktz8866/` (`ktz8866.sys`, `ktz8866.inf`, `ktz8866.cat`)
+   - `nt36532spi/` (`nt36532spi.sys`, `nt36532spi.inf`, `nt36532spi.cat`)
+   - `pipapwr/` (`pipapwr.sys`, `pipapwr.inf`, `pipapwr.cat`)
+   - `pipa_test_cert.cer` and `pipa_test_cert.pfx` (password: `pipa`), plus `MD5SUMS.txt` and `SHA256SUMS.txt`.
+3. **External user-supplied materials** (never committed to Git):
+   - Windows 11 ARM64 `install_pro.wim` (22621 / 23H2 recommended).
+   - WOA-Project Kona BSP (`kona_bsp/Drivers/`) for base SoC drivers (`batch_base.txt`) and GPU `_DEP` drivers (`batch_gpu_deps.txt`).
+   - Xiaomi `pipa` firmware files (`nt36532_csot.bin` / `nt36532_tianma.bin` for touch, `htbtfw20.tlv` / `htnv20.bin` for QCA6390 Bluetooth, plus `a650_zap` / `venus` processed via [`scripts/prepare_pipa_gpu_driver.py`](../scripts/prepare_pipa_gpu_driver.py)).
 
-It also expects the whole UFS LUN0 to appear to the host as a USB disk with:
+Verify downloaded CI artifacts before use:
 
-- Size: `253461790720` bytes
-- Logical sector size: `4096` bytes
-- GPT partition table
-
-These are **script-specific expected values**, not universal pipa partition instructions. Your actual partition map must be read and compared before proceeding. Never create, move, resize, format or delete partitions based only on partition numbers copied from this guide.
-
-## 5. Phase 0 — inventory and backups (read-only on the tablet)
-
-The host-side wrapper is `RUN_PHASE0B.bat`, which calls `phase0b_verify.ps1`.
-
-It reads partition tables and backs up selected partitions no larger than 512 MiB, then compares file sizes and MD5 hashes. It intentionally excludes large or sensitive partitions such as `userdata`, `super`, `cache`, `metadata`, and the proposed ESP/Windows partitions.
-
-Important limitations:
-
-- This is **not a complete whole-device backup**.
-- Keep backups somewhere other than the tablet's internal storage.
-- Verify that every backup reports `OK`; investigate every mismatch.
-- Preserve the partition list and backup logs.
-- Separately arrange a reliable full firmware/critical-partition restore path.
-
-Do not continue if backups are incomplete or the partition table differs from the expected layout.
-
-## 6. Phase 1 — build and test UEFI without flashing
-
-Follow [uefi/BUILD.md](../uefi/BUILD.md) to build Mu-Silicium with the pipa-specific patch and generated `pipa_k` ACPI table.
-
-The repository's documented first test uses:
-
-```sh
-fastboot boot Mu-pipa.img
+```bash
+md5sum -c MD5SUMS.txt
+sha256sum -c SHA256SUMS.txt
 ```
 
-This is a **temporary boot** and does not flash the image. Confirm that the UEFI display appears and that the device can proceed to the expected boot path before considering any permanent flash.
+---
 
-Do not flash an unverified UEFI image. The permanent-flash helper is a separate operation and should only be considered after the temporary boot and recovery path are proven.
+## 4. Phase 0 — Partition Inventory & Backups (Recommended)
 
-## 7. Phase 2 — deploy Windows (current Windows-host path only)
+Before any repartitioning, back up all critical non-userdata partitions (including `persist`, `persistbak`, `modem*`, `boot_a`, `boot_b`, `fsc`, `fsg`, `modemst1`, `modemst2`, and primary/backup GPT headers) to external storage.
 
-The current host-side entry point is:
+- On Windows: run `scripts\windows\RUN_PHASE0B.bat` (`phase0b_verify.ps1`) in TWRP/recovery.
+- On Linux: back up `/dev/block/by-name/*` (excluding `userdata`, `super`, `cache`, `metadata`) and `sgdisk --backup=gpt_sda.bin /dev/sdX` off-device.
 
-- `RUN_PHASE2_INSTALL.bat`
-- `phase2_install.ps1`
+---
 
-The script expects `install_pro.wim` in the parent workspace and performs these operations:
+## 5. Option A: Pad-Only / Linux-Host Installation (`scripts/linux/`)
 
-1. Checks that the WIM exists and selects the Windows 11 Pro image index.
-2. Looks for the tablet's whole UFS LUN0 exported over USB mass storage.
-3. Checks the disk size, 4096-byte logical sectors, GPT layout, and exact p34/p35 sizes.
-4. Requires the operator to type `YES`.
-5. Formats **only p35 as NTFS and p34 as FAT32**, applies the WIM, writes the unattended setup file, and creates UEFI boot files with `bcdboot`.
-6. Sets BCD options and removes temporary drive letters.
+Full command reference: [`scripts/linux/README.md`](../scripts/linux/README.md).
 
-The script aborts when the expected disk or partition sizes do not match. Do not bypass those checks.
+1. **Export UFS LUN0 over USB Mass Storage**:
+   - Either `fastboot boot Mu-pipa-automsc.img` (auto-exports whole UFS LUN0 over USB MSC),
+   - Or `fastboot boot Mu-pipa-qpep8250.img` and hold **Volume Down** at the Silicium logo,
+   - Or in TWRP/recovery run [`scripts/android/msc_sda.sh`](../scripts/android/msc_sda.sh).
+2. **Verify 4K sector geometry & GPT layout (read-only `--dry-run`)**:
+   ```bash
+   python3 -B scripts/linux/install_woa_pipa.py --device /dev/sdX --mode inspect-only
+   python3 -B scripts/linux/install_woa_pipa.py \
+     --device /dev/sdX \
+     --mode replace-userdata \
+     --esp-mib 1024 \
+     --wim /path/to/install_pro.wim
+   ```
+   Use `--mode split-userdata --win-size 96G` instead of `--mode replace-userdata` if keeping a shrunk Android `userdata` partition (remember to shrink/format Android's filesystem cleanly before booting Android).
+3. **Execute installation (`--apply`)**:
+   ```bash
+   sudo python3 -B scripts/linux/install_woa_pipa.py \
+     --device /dev/sdX \
+     --mode replace-userdata \
+     --esp-mib 1024 \
+     --wim /path/to/install_pro.wim \
+     --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
+     --kona-drivers /path/to/kona_bsp/Drivers \
+     --firmware-dir /path/to/pipa_firmware \
+     --apply
+   ```
+   This backs up the original GPT outside the repo, writes 1 MiB-aligned 4K Primary + Backup GPT headers, formats FAT32 `ESP` + NTFS `Windows`, applies `install_pro.wim` via `wimlib-imagex`, populates `\EFI\Microsoft\Boot\bootmgfw.efi`, `\EFI\Boot\bootaa64.efi`, and `BCD` (`testsigning`, `nointegritychecks`, `recoveryenabled=no`, `IgnoreAllFailures`), and invokes `stage_drivers_offline.py` to stage drivers, firmware blobs, and `Windows\Panther\unattend.xml` (`offlineServicing` `Microsoft-Windows-PnpCustomizationsNonWinPE` `DriverPaths` + `specialize` + `oobeSystem`).
+4. **First UEFI boot**:
+   Press **Volume Up** on `AutoMassStorageDxe` (or reboot to fastboot) and test-boot:
+   ```bash
+   fastboot boot Mu-pipa-qpep8250.img
+   ```
 
-### Critical mass-storage warning
+---
 
-The Android helper `scripts/android/msc_sda.sh` exports the **entire** `/dev/block/sda` UFS LUN as a writable USB mass-storage device while also retaining ADB. This exposes the tablet's partition table and data to the host. Close Android apps that may write to storage and do not allow Windows to initialize, repair, or format any partition other than the two explicitly intended by the reviewed install script.
+## 6. Option B: Windows-Host Installation (`scripts/windows/`)
 
-If Windows shows an unexpected disk-initialization or format prompt, cancel it. Never initialize the tablet disk.
+On a Windows 10/11 PC with ADB/Fastboot at `C:\platform-tools\`, place `install_pro.wim` and `kona_bsp\Drivers` in the workspace:
 
-## 8. Phase 3 — first UEFI boot
+1. **Create `esp` and `win` GPT partitions** (if starting from stock Android `userdata`) — e.g. via `install_woa_pipa.py --gpt-only --apply` on Linux or `parted`/`sgdisk` in recovery.
+2. **Deploy Windows (`phase2_install.ps1`)**:
+   Run `scripts\windows\RUN_PHASE2_INSTALL.bat` as Administrator.
+   - Uses `pipa_disk_lib.ps1` (`Find-PipaDisk`, `Resolve-PipaPartitions`) to detect 128/256/512 GB 4K USB `pipa` GPT disks and resolve `esp` and `win` dynamically by GPT name/type/offset.
+   - Prompts for exact `YES`, formats `win` (NTFS) and `esp` (FAT32), runs `dism /Apply-Image`, copies `scripts\windows\unattend.xml`, sets `OsDefaultRoleSwitchMode=1` and `PreventDeviceEncryption=1`, runs `bcdboot`, and sets BCD test-signing + `IgnoreAllFailures`.
+3. **Inject base drivers BEFORE first boot (`phase5_drivers.ps1`)**:
+   Run `scripts\windows\RUN_PHASE5_BATCH_BASE.bat` (or pass `-Batch batch_base.txt`) while the tablet is in UEFI Mass Storage (`Vol Down` at Silicium logo).
+   - Snapshots `Windows\System32\config` (`LAST_CONFIG_SNAPSHOT.txt`), sets `CrashControl`, installs `C:\pipa-logs\dump.cmd`, injects `batch_base.txt` via DISM, and detaches the temporary drive letter cleanly.
+4. **First UEFI boot (`phase3_boot.ps1`)**:
+   ```bat
+   fastboot boot Mu-pipa-qpep8250.img
+   ```
+   Wait for `specialize` and `oobeSystem` auto-logon (`pipa` / placeholder password in `unattend.xml` — change `CHANGE_ME` before deploying!).
 
-The current temporary boot helper is `RUN_PHASE3_BOOT.bat` / `phase3_boot.ps1`. It reboots to fastboot when ADB is available and runs `fastboot boot` on the selected UEFI image.
+---
 
-Watch the tablet directly. First boot can take several minutes. If it fails, return to fastboot/recovery and restore the known-good boot path; do not proceed to permanent flashing or driver injection until the cause is understood.
+## 7. Post-Install Bring-Up: Custom Drivers, Wi-Fi/BT, and Adreno 650 GPU
 
-## 9. Phase 4 — collect diagnostics
+1. **Custom `pipa` drivers**: Stage/inject `qcpep8250`, `ktz8866`, `nt36532spi` (plus `nt36532_csot.bin` / `nt36532_tianma.bin` in `Windows\System32\drivers\`), and `pipapwr` (plus `htbtfw20.tlv` / `htnv20.bin` in `Windows\System32\drivers\`) with `pipa_test_cert.cer` trusted in offline `AuthRoot` and `TrustedPublisher`.
+2. **Adreno 650 GPU / Display / Venus stack**: Follow [`docs/GPU_BRINGUP_GUIDE.md`](GPU_BRINGUP_GUIDE.md) (`scripts/prepare_pipa_gpu_driver.py` + `phase11_gpu_stack.ps1 -Stage Deps` then `-Stage Gpu`, or `stage_drivers_offline.py --gpu-stage deps` / `gpu`).
+3. **Kernel debugging (optional)**: Use `RUN_PHASE9_KD_ON.bat` / `RUN_PHASE9_KD_OFF.bat` (note: update `phase9_kdnet.ps1` if running on non-256 GB partition maps).
+4. **Permanent UEFI flash (only after full stability verification)**:
+   Never flash until `fastboot boot Mu-pipa-qpep8250.img` boots cleanly across cold reboots and you have a verified `boot_a.img` backup (`fastboot flash boot_a ...`).
 
-Use the appropriate `RUN_PHASE4*` helper only after Windows has booted or UEFI mass storage is active, as required by that helper. Preserve the resulting logs for debugging.
+---
 
-Do not assume that a successful Windows boot means all hardware is supported. Check Device Manager and the repository status log.
+## 8. Troubleshooting & Recovery
 
-## 10. Phase 5 — inject drivers offline
-
-The current host-side driver injection tool is `phase5_drivers.ps1`, called by the `RUN_PHASE5_BATCH*.bat` wrappers.
-
-It expects:
-
-- The tablet's Windows partition to be exposed through UEFI mass storage.
-- The expected p35 size and a valid Windows installation.
-- The Kona BSP at `kona_bsp\Drivers\`.
-- A selected driver batch text file.
-
-Before injecting drivers, the script snapshots the Windows registry configuration folder. It then uses DISM to add the listed drivers offline and can set selected devices to re-enumerate on first boot.
-
-**Do not inject every driver at once.** Use reviewed batches, retain the registry snapshot and logs, and verify each batch. Some experimental packages can make Windows unbootable.
-
-### PEP-specific warning
-
-- Qualcomm PEP is still under active pipa-specific investigation.
-- The diagnostic patch in this repository reads rail state; it is not a complete power-management fix.
-- Do not install `PPMSettings-8250Profiles.wd.ppkg`. The project notes document a critical boot failure associated with it.
-- Do not treat the current unsigned GitHub Actions build as an installable production driver. Driver signing, certificate trust and test-signing requirements must be resolved and documented before deployment.
-
-## 11. Hardware status and driver expectations
-
-Check [STATUS_LOG.md](STATUS_LOG.md) for the latest tested state. The repository has separate work for touchscreen, Bluetooth, WLAN/power, backlight and Qualcomm PEP; these are not all supplied by the PEP driver.
-
-A working touch or Bluetooth path does not prove Wi-Fi internet access, GPU acceleration, charging or power management works. Test each device independently and record its hardware ID, driver version, Device Manager status and relevant logs.
-
-## 12. Recovery and rollback
-
-Before any destructive operation:
-
-- Keep verified backups off-device.
-- Know how to enter fastboot and recovery with physical buttons.
-- Keep a known-good stock boot image and a tested restore procedure.
-- Do not flash UEFI permanently until temporary boot is reliable.
-- Do not accept Windows disk-initialization prompts.
-- If an experimental driver causes a boot loop, use the documented clean-reinstall/known-good workflow rather than improvising registry edits on a damaged installation.
-
-The repository's rollback scripts are host-side tools and are not substitutes for a complete firmware backup.
-
-## 13. What is still needed for a Pad-only installation
-
-The following work must be completed before this project can honestly claim a no-PC installation method:
-
-1. A reproducible GitHub Actions build and release pipeline for the required UEFI and ARM64 driver artifacts.
-2. A verified way to obtain and validate the Windows ARM64 image on the tablet.
-3. A Termux/recovery-compatible deployment tool that safely applies the WIM and creates the ESP/BCD without relying on Windows DISM/DiskPart on a PC.
-4. A reviewed, device-specific partition plan generated from the live partition table rather than hard-coded partition numbers.
-5. A safe tablet-side UEFI boot/flash flow with checksum checks and a tested rollback route.
-6. A complete pre-first-boot driver staging process, including signing and test-signing requirements.
-7. End-to-end testing on pipa and clear logs for each stage.
-
-Until these are done and tested, this document is a map of the existing workflow and its gaps—not a claim that Windows can already be installed from the Pad alone.
+- **Blue screen or driver boot loop**: Boot back into UEFI Mass Storage (`Vol Down` or `Mu-pipa-automsc.img`) and restore the registry snapshot recorded in `LAST_CONFIG_SNAPSHOT.txt` (or `pipa-offline-backup-*` for Linux staging). If `PPMSettings-8250Profiles.wd.ppkg` was accidentally applied, delete it from `Windows\Provisioning\Packages\` before restoring the registry, or perform a clean Windows reapply.
+- **No boot device / BCD error (`0xc000000e` / `0xc0000225`)**: Verify `esp` is FAT32 (`>= 260 MiB` on 4K sectors), GPT type `c12a7328-f81f-11d2-ba4b-00a0c93ec93b`, and that `BCD` device/osdevice GUIDs match the live GPT `DiskGUID`, `esp` `UniquePartitionGUID`, and `win` `UniquePartitionGUID`.
+- **PCIe0 / Wi-Fi inspection**: Boot `Mu-pipa-pcie-dbg.img` via `fastboot boot` to view on-screen `PcieInit:` link training and Bus 1 enumeration diagnostics.

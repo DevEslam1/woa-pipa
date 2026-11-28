@@ -43,6 +43,9 @@
     <ClCompile Include="ktz8866.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="ktz8866_ioctl.h" />
+  </ItemGroup>
+  <ItemGroup>
     <Inf Include="ktz8866.inx" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -22,10 +22,13 @@ typedef enum power_action_kind {
     POWER_PSTATE_ADJUST = 7,
 
     POWER_FOOTSWITCH = 8,
-    POWER_NPA = 9
+    POWER_NPA = 9,
+    POWER_PMIC_WLED = 10,
+    POWER_PSTATE_SAVE = 11,
+    POWER_PSTATE_RESTORE = 12
 } power_action_kind_t;
 
-#define POWER_KIND_COUNT 10u
+#define POWER_KIND_COUNT 13u
 
 typedef struct power_action {
     power_action_kind_t kind;
@@ -85,6 +88,11 @@ typedef struct power_action {
             uint32_t type;
             uint32_t level;
         } npa;
+
+        struct {
+            char ioctl[POWER_NAME_BYTES];
+            uint32_t fields[2];
+        } pmic_wled;
     } u;
 } power_action_t;
 
@@ -254,6 +262,10 @@ power_result_t power_execute_comp_f_state(const power_sequence_t* f_state, uint3
 power_result_t power_compile_aeo_bf_state(const void* buf, size_t length, const char* dev_path,
                                           uint32_t comp, uint32_t f_state,
                                           power_sequence_t* sequence);
+power_result_t power_compile_aeo_bf_state_phase(const void* buf, size_t length,
+                                                const char* dev_path, uint32_t comp,
+                                                uint32_t f_state, int exit_phase,
+                                                power_sequence_t* sequence);
 power_result_t power_compile_aeo_b(const void* buf, size_t length, const char* dev_path,
                                    uint32_t d_state, power_sequence_t* sequence);
 /* empty F-state programs still require a validated desc and physical current-state
