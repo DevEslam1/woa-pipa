@@ -13,6 +13,7 @@
 #include "rpmh_irq_pipeline.h"
 #include "rpmh_amc_drain.h"
 #include "gcc.h"
+#include "action_opcode.h"
 #include "config.h"
 #include "commit.h"
 #include "bus.h"
