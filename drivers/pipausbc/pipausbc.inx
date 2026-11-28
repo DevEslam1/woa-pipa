@@ -1,0 +1,63 @@
+;
+; pipausbc.inx - Type-C Mux (FSA4480) and USB3/DP Redriver (PS5169) driver (Xiaomi Pad 6 / pipa)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = pipausbc.cat
+DriverVer   = 11/28/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipausbc.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%FsaDesc% = PipaUsbC_Inst, ACPI\FSA04480
+%PsDesc%  = PipaUsbC_Inst, ACPI\PIPA5169
+
+[PipaUsbC_Inst.NT]
+CopyFiles = PipaUsbC_Files
+
+[PipaUsbC_Files]
+pipausbc.sys
+
+[PipaUsbC_Inst.NT.HW]
+AddReg = PipaUsbC_HW
+
+[PipaUsbC_HW]
+HKR,,EnableAutoMode,0x00010001,1
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"
+
+[PipaUsbC_Inst.NT.Services]
+AddService = pipausbc, 0x00000002, PipaUsbC_Svc
+
+[PipaUsbC_Svc]
+DisplayName   = %SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pipausbc.sys
+
+[PipaUsbC_Inst.NT.Wdf]
+KmdfService = pipausbc, PipaUsbC_Wdf
+
+[PipaUsbC_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg     = "woa-pipa"
+Disk    = "pipausbc install disk"
+FsaDesc = "ON Semiconductor FSA4480 Type-C Mux (pipa)"
+PsDesc  = "Parade PS5169 USB3/DP Type-C Redriver (pipa)"
+SvcDesc = "pipa USB Type-C Mux and Redriver Driver"

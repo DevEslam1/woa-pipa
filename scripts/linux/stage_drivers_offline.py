@@ -26,6 +26,7 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 DEFAULT_UNATTEND = REPO_ROOT / "scripts" / "windows" / "unattend.xml"
 DEFAULT_BATCH_BASE = REPO_ROOT / "scripts" / "windows" / "batch_base.txt"
 DEFAULT_BATCH_GPU_DEPS = REPO_ROOT / "scripts" / "windows" / "batch_gpu_deps.txt"
+DEFAULT_BATCH_TYPEC_BATTERY = REPO_ROOT / "scripts" / "windows" / "batch_typec_battery.txt"
 
 # Files/drivers known to break or hang pipa if injected offline
 UNSAFE_FILENAME_BLOCKLIST = {
@@ -71,6 +72,28 @@ def contains_inf(directory: Path) -> bool:
     return False
 
 
+def resolve_kona_paths(
+    kona_drivers: Optional[Path],
+    kona_root: Optional[Path],
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Resolve both kona_bsp root and kona_bsp/Drivers from either flag."""
+    drv = kona_drivers
+    root = kona_root
+    if root and not drv:
+        cand = root / "Drivers"
+        if cand.is_dir():
+            drv = cand
+    if drv and not root:
+        if drv.name.lower() == "drivers" and (drv.parent / "Drivers").is_dir():
+            root = drv.parent
+        elif (drv / "Drivers").is_dir():
+            root = drv
+            drv = drv / "Drivers"
+        else:
+            root = drv.parent
+    return drv, root
+
+
 def discover_driver_sources(
     artifacts_dir: Optional[Path],
     staged_dir: Optional[Path],
@@ -78,6 +101,8 @@ def discover_driver_sources(
     batches: List[Path],
     extra_dirs: List[Path],
     gpu_stage: str,
+    kona_root: Optional[Path] = None,
+    typec_battery: bool = False,
 ) -> Tuple[List[Tuple[str, Path]], List[str]]:
     """Collect (target_rel_subdir, source_dir) pairs and warnings."""
     packages: List[Tuple[str, Path]] = []
@@ -86,12 +111,18 @@ def discover_driver_sources(
     # 1. CI-built ARM64 driver packages (pipa-drivers-arm64)
     if artifacts_dir:
         base = artifacts_dir / "pipa-drivers-arm64" if (artifacts_dir / "pipa-drivers-arm64").is_dir() else artifacts_dir
-        for idx, name in enumerate(("qcpep8250", "ktz8866", "nt36532spi", "pipapwr"), start=1):
+        ci_required = ["qcpep8250", "ktz8866", "nt36532spi", "pipapwr"]
+        if typec_battery:
+            ci_required.extend(["pipausbc", "pipabatt"])
+        for idx, name in enumerate(ci_required, start=1):
             cand = base / name
             if cand.is_dir() and contains_inf(cand):
-                packages.append((f"0{idx}_ci_{name}", cand))
+                packages.append((f"{idx:02d}_ci_{name}", cand))
             else:
                 warnings.append(f"CI driver package not found or missing .inf: {cand}")
+        pipabt_cand = base / "pipabt"
+        if pipabt_cand.is_dir() and contains_inf(pipabt_cand):
+            packages.append(("09_ci_pipabt", pipabt_cand))
 
     # 2. Kona BSP batch packages (e.g., batch_base.txt)
     if kona_drivers:
@@ -108,6 +139,30 @@ def discover_driver_sources(
                         packages.append((f"10_kona/{rel}", src))
                     else:
                         warnings.append(f"Batch entry missing or lacks .inf: {src}")
+
+    # 2b. Type-C & Battery Kona BSP INFs (batch_typec_battery.txt, relative to kona_bsp/)
+    if typec_battery:
+        if not DEFAULT_BATCH_TYPEC_BATTERY.is_file():
+            warnings.append(f"Type-C/Battery batch file not found: {DEFAULT_BATCH_TYPEC_BATTERY}")
+        elif not kona_root and not kona_drivers:
+            warnings.append("--typec-battery requested without --kona-drivers/--kona-root; skipping Kona Type-C/Battery INFs")
+        else:
+            base_root = kona_root if (kona_root and kona_root.is_dir()) else kona_drivers
+            for rel in parse_batch_file(DEFAULT_BATCH_TYPEC_BATTERY):
+                rel_p = Path(rel)
+                cand = (base_root / rel_p) if base_root else rel_p
+                if not cand.exists() and kona_drivers and (kona_drivers / rel_p).exists():
+                    cand = kona_drivers / rel_p
+                src_dir = cand.parent if cand.suffix.lower() == ".inf" else cand
+                valid = cand.is_file() if cand.suffix.lower() == ".inf" else cand.is_dir()
+                if valid and contains_inf(src_dir):
+                    try:
+                        rel_dir = src_dir.relative_to(base_root)
+                    except ValueError:
+                        rel_dir = Path(src_dir.name)
+                    packages.append((f"15_typec_battery/{rel_dir.as_posix()}", src_dir))
+                else:
+                    warnings.append(f"Type-C/Battery Kona entry missing: {cand}")
 
     # 3. Staged GPU / _DEP packages (from scripts/prepare_pipa_gpu_driver.py)
     if staged_dir:
@@ -246,6 +301,9 @@ def build_unattend_xml(
     install_drivers_firstboot: bool,
     password: Optional[str],
     timezone: Optional[str],
+    typec_battery: bool = False,
+    usb_typec_keep_on: int = 1,
+    enable_fast_charge_pump: int = 0,
 ) -> str:
     """Build unattend.xml containing offlineServicing DriverPaths + specialize + oobeSystem."""
     if base_unattend.is_file():
@@ -350,6 +408,14 @@ def build_unattend_xml(
         extra_sync_cmds.append(r"certutil -addstore -f TrustedPublisher C:\pipa-drivers\pipa_test_cert.cer")
     if has_gop_reg:
         extra_sync_cmds.append(r"reg import C:\pipa-drivers\pipa_panel_gop_handoff.reg")
+    if typec_battery:
+        extra_sync_cmds.extend(
+            [
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v UsbTypecKeepOn /t REG_DWORD /d {usb_typec_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v UsbTypecKeepOn /t REG_DWORD /d {usb_typec_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipabatt\Parameters /v EnableFastChargePump /t REG_DWORD /d {enable_fast_charge_pump} /f",
+            ]
+        )
 
     for cmd in extra_sync_cmds:
         if cmd in existing_cmds:
@@ -397,7 +463,13 @@ def build_unattend_xml(
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
 
 
-def build_offline_reg_files(display_keep_on: int, has_gpu: bool) -> Tuple[str, str]:
+def build_offline_reg_files(
+    display_keep_on: int,
+    has_gpu: bool,
+    typec_battery: bool = False,
+    usb_typec_keep_on: int = 1,
+    enable_fast_charge_pump: int = 0,
+) -> Tuple[str, str]:
     """Generate Windows Registry .reg content for SYSTEM and SOFTWARE hives."""
     sys_lines = [
         "Windows Registry Editor Version 5.00",
@@ -415,11 +487,26 @@ def build_offline_reg_files(display_keep_on: int, has_gpu: bool) -> Tuple[str, s
         "",
         "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\qcpep\\Parameters]",
         f'"GpuDisplayKeepOn"=dword:{display_keep_on:08x}',
-        "",
-        "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\qcpep_8480\\Parameters]",
-        f'"GpuDisplayKeepOn"=dword:{display_keep_on:08x}',
-        "",
     ]
+    if typec_battery:
+        sys_lines.append(f'"UsbTypecKeepOn"=dword:{usb_typec_keep_on:08x}')
+    sys_lines.extend(
+        [
+            "",
+            "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\qcpep_8480\\Parameters]",
+            f'"GpuDisplayKeepOn"=dword:{display_keep_on:08x}',
+        ]
+    )
+    if typec_battery:
+        sys_lines.extend(
+            [
+                f'"UsbTypecKeepOn"=dword:{usb_typec_keep_on:08x}',
+                "",
+                "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipabatt\\Parameters]",
+                f'"EnableFastChargePump"=dword:{enable_fast_charge_pump:08x}',
+            ]
+        )
+    sys_lines.append("")
 
     sw_lines = [
         "Windows Registry Editor Version 5.00",
@@ -432,8 +519,161 @@ def build_offline_reg_files(display_keep_on: int, has_gpu: bool) -> Tuple[str, s
     ]
     if has_gpu:
         sw_lines.append('"PipaGpuLogs"="cmd /c C:\\\\pipa-logs\\\\dump_gpu.cmd"')
+    if typec_battery:
+        sw_lines.append('"PipaTypecBattLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_typec_battery.cmd"')
     sw_lines.append("")
     return "\r\n".join(sys_lines), "\r\n".join(sw_lines)
+
+
+def build_genpass_cleanup_reg(instance_keys: Optional[List[str]] = None) -> str:
+    """Build single-header .reg clearing genpass/NULL misbinding on QCOM257D (UCP0) and QCOM250D (TLMM)."""
+    targets = instance_keys or [
+        "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM257D\\2&daba3ff&0",
+        "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM250D\\0",
+    ]
+    lines = ["Windows Registry Editor Version 5.00", ""]
+    for key in targets:
+        lines.extend(
+            [
+                f"[{key}]",
+                '"Service"=-',
+                '"Driver"=-',
+                '"Class"=-',
+                '"ClassGUID"=-',
+                '"Mfg"=-',
+                '"DeviceDesc"=-',
+                '"ConfigFlags"=dword:00000020',
+                "",
+            ]
+        )
+    return "\r\n".join(lines)
+
+
+def build_dump_typec_battery_cmd() -> str:
+    """Build C:\\woa_pipa_check\\dump_typec_battery.cmd content for Windows target."""
+    return "\r\n".join(
+        [
+            "@echo off",
+            "if not exist C:\\woa_pipa_check mkdir C:\\woa_pipa_check",
+            "echo ===== PIPA TYPE-C & BATTERY DIAGNOSTICS %date% %time% ===== > C:\\woa_pipa_check\\last_run.txt",
+            "wmic path Win32_Battery get /format:list > C:\\woa_pipa_check\\win32_battery.txt 2>&1",
+            'powershell -NoProfile -Command "Get-CimInstance -ClassName Win32_Battery | Format-List *" >> C:\\woa_pipa_check\\win32_battery.txt 2>&1',
+            "powercfg /batteryreport /output C:\\woa_pipa_check\\battery_report.html > C:\\woa_pipa_check\\powercfg_battery.txt 2>&1",
+            "pnputil /enum-devices /problem > C:\\woa_pipa_check\\problem_devices.txt 2>&1",
+            "pnputil /enum-devices /class Battery /drivers > C:\\woa_pipa_check\\pnp_battery.txt 2>&1",
+            "pnputil /enum-devices /class USBDevice /drivers > C:\\woa_pipa_check\\pnp_usbdevice.txt 2>&1",
+            "pnputil /enum-devices /class USB /drivers > C:\\woa_pipa_check\\pnp_usb.txt 2>&1",
+            "pnputil /enum-devices /class System /drivers > C:\\woa_pipa_check\\pnp_system.txt 2>&1",
+            "pnputil /enum-devices /drivers > C:\\woa_pipa_check\\all_drivers.txt 2>&1",
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\FSA04480" /s > C:\\woa_pipa_check\\reg_pipausbc.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\PIPA5169" /s >> C:\\woa_pipa_check\\reg_pipausbc.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\PIPA2597" /s > C:\\woa_pipa_check\\reg_pipabatt.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM257D" /s > C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM250D" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM2582" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM2531" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM252D" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM257F" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM2597" /s >> C:\\woa_pipa_check\\reg_typec_enum.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\qcpep_8480\\Parameters" /s > C:\\woa_pipa_check\\reg_services.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\pipausbc" /s >> C:\\woa_pipa_check\\reg_services.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\pipabatt" /s >> C:\\woa_pipa_check\\reg_services.txt 2>&1',
+            "(for %%S in (qcpep_8480 qci2c qcgpio qcadc qcpmictcc qcusbctcpm qcbattmngr qcbattminiclass qcfgbcl pipausbc pipabatt) do @sc query %%S) > C:\\woa_pipa_check\\services_status.txt 2>&1",
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Microsoft-Windows-Kernel-PnP\'] and (Level=1 or Level=2 or Level=3)]]" /c:50 /f:text > C:\\woa_pipa_check\\kmdf_pnp_events.txt 2>&1',
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Microsoft-Windows-DriverFrameworks-KernelMode\']]]" /c:50 /f:text >> C:\\woa_pipa_check\\kmdf_pnp_events.txt 2>&1',
+            "dir /b C:\\Windows\\System32\\LogFiles\\WDF > C:\\woa_pipa_check\\wdf_logs.txt 2>&1",
+            "if exist C:\\Windows\\System32\\LogFiles\\WDF\\*.etl copy /y C:\\Windows\\System32\\LogFiles\\WDF\\*.etl C:\\woa_pipa_check\\ >> C:\\woa_pipa_check\\wdf_logs.txt 2>&1",
+            "echo %date% %time% >> C:\\woa_pipa_check\\last_run.txt",
+            "",
+        ]
+    )
+
+
+def probe_hivex_genpass_cleanup(
+    sys_hive: Path,
+    enable_fast_charge_pump: int,
+    force_genpass: bool,
+) -> Optional[str]:
+    """Inspect offline SYSTEM hive for genpass/NULL QCOM257D/QCOM250D instances and PIPA2597 params."""
+    tool = shutil.which("hivexregedit")
+    if not tool:
+        return None
+
+    cleanup_instances: List[str] = []
+    pipa2597_dp_keys: List[str] = []
+    reinstall_instances: List[str] = []
+
+    for acpi_id in ("QCOM257D", "QCOM250D", "PIPA2597"):
+        sub = f"ControlSet001\\Enum\\ACPI\\{acpi_id}"
+        proc = subprocess.run(
+            [tool, "--export", "--prefix", "HKEY_LOCAL_MACHINE\\SYSTEM", str(sys_hive), sub],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+
+        cur_key = ""
+        cur_vals: Dict[str, str] = {}
+
+        def _flush() -> None:
+            if not cur_key:
+                return
+            parts = cur_key.split("\\")
+            # Exact instance node: HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Enum\ACPI\<ID>\<INSTANCE>
+            if len(parts) != 7:
+                return
+            if acpi_id == "PIPA2597":
+                pipa2597_dp_keys.append(cur_key + "\\Device Parameters")
+                return
+            svc_raw = cur_vals.get("service", "")
+            drv_raw = cur_vals.get("driver", "")
+            cfg_raw = cur_vals.get("configflags", "").lower()
+            is_genpass = ("genpass" in svc_raw.lower()) or ("genpass" in drv_raw.lower())
+            is_null = (not svc_raw) and (cfg_raw in ("", "dword:00000000", "dword:0"))
+            if is_genpass or is_null:
+                cleanup_instances.append(cur_key)
+            else:
+                reinstall_instances.append(cur_key)
+
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                _flush()
+                cur_key = line[1:-1]
+                cur_vals = {}
+            elif "=" in line and line.startswith('"'):
+                k, v = line.split("=", 1)
+                cur_vals[k.strip('"').lower()] = v.strip().strip('"')
+        _flush()
+
+    if not cleanup_instances and force_genpass:
+        return build_genpass_cleanup_reg()
+
+    if not cleanup_instances and not reinstall_instances and not pipa2597_dp_keys:
+        return None
+
+    lines = ["Windows Registry Editor Version 5.00", ""]
+    for key in cleanup_instances:
+        lines.extend(
+            [
+                f"[{key}]",
+                '"Service"=-',
+                '"Driver"=-',
+                '"Class"=-',
+                '"ClassGUID"=-',
+                '"Mfg"=-',
+                '"DeviceDesc"=-',
+                '"ConfigFlags"=dword:00000020',
+                "",
+            ]
+        )
+    for key in reinstall_instances:
+        lines.extend([f"[{key}]", '"ConfigFlags"=dword:00000020', ""])
+    for dp_key in pipa2597_dp_keys:
+        lines.extend([f"[{dp_key}]", f'"EnableFastChargePump"=dword:{enable_fast_charge_pump:08x}', ""])
+    return "\r\n".join(lines)
 
 
 def apply_hivexregedit(hive_path: Path, reg_text: str, prefix: str) -> None:
@@ -473,7 +713,9 @@ def run_staging(args: argparse.Namespace) -> int:
     win_root = Path(args.win_root).resolve()
     artifacts_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
     staged_dir = Path(args.staged_dir).resolve() if args.staged_dir else None
-    kona_drivers = Path(args.kona_drivers).resolve() if args.kona_drivers else None
+    raw_kona_drv = Path(args.kona_drivers).resolve() if args.kona_drivers else None
+    raw_kona_root = Path(args.kona_root).resolve() if args.kona_root else None
+    kona_drivers, kona_root = resolve_kona_paths(raw_kona_drv, raw_kona_root)
     firmware_dir = Path(args.firmware_dir).resolve() if args.firmware_dir else None
     touch_fw_dir = Path(args.touch_fw).resolve() if args.touch_fw else None
     bt_fw_dir = Path(args.bt_fw).resolve() if args.bt_fw else None
@@ -481,6 +723,9 @@ def run_staging(args: argparse.Namespace) -> int:
     unattend_base = Path(args.unattend).resolve() if args.unattend else DEFAULT_UNATTEND
     batches = [Path(b).resolve() for b in args.batch] if args.batch else ([DEFAULT_BATCH_BASE] if kona_drivers else [])
     extra_dirs = [Path(e).resolve() for e in args.extra_driver_dir]
+
+    typec_battery = bool(args.typec_battery or args.all)
+    effective_gpu_stage = "gpu" if (args.all and args.gpu_stage == "none") else args.gpu_stage
 
     execute = bool(args.apply or args.execute)
 
@@ -506,7 +751,9 @@ def run_staging(args: argparse.Namespace) -> int:
         kona_drivers=kona_drivers,
         batches=batches,
         extra_dirs=extra_dirs,
-        gpu_stage=args.gpu_stage,
+        gpu_stage=effective_gpu_stage,
+        kona_root=kona_root,
+        typec_battery=typec_battery,
     )
     fw_files, fw_warnings = discover_firmware_files(firmware_dir, touch_fw_dir, bt_fw_dir)
     cer_path, gop_reg_path = find_support_files(artifacts_dir, staged_dir, cert_cer)
@@ -524,15 +771,23 @@ def run_staging(args: argparse.Namespace) -> int:
         install_drivers_firstboot=not args.no_firstboot_pnp,
         password=args.password,
         timezone=args.timezone,
+        typec_battery=typec_battery,
+        usb_typec_keep_on=args.usb_typec_keep_on,
+        enable_fast_charge_pump=args.enable_fast_charge_pump,
     )
     sys_reg_txt, sw_reg_txt = build_offline_reg_files(
         display_keep_on=args.display_keep_on,
-        has_gpu=(args.gpu_stage == "gpu"),
+        has_gpu=(effective_gpu_stage == "gpu"),
+        typec_battery=typec_battery,
+        usb_typec_keep_on=args.usb_typec_keep_on,
+        enable_fast_charge_pump=args.enable_fast_charge_pump,
     )
 
     print("=== woa-pipa Offline Driver & Unattend Stager ===")
     print(f"Mode           : {'APPLY (WRITING TO TARGET)' if execute else 'DRY-RUN (no changes written)'}")
     print(f"Target root    : {win_root}")
+    print(f"Type-C/Battery : {'enabled' if typec_battery else 'disabled'} (UsbTypecKeepOn={args.usb_typec_keep_on}, EnableFastChargePump={args.enable_fast_charge_pump})")
+    print(f"GPU stage      : {effective_gpu_stage}")
     print(f"Driver packages: {len(packages)}")
     for rel, src in packages:
         print(f"  - {src} -> <win>/pipa-drivers/{rel}")
@@ -596,6 +851,8 @@ def run_staging(args: argparse.Namespace) -> int:
 
     (drivers_dst / "pipa_offline_system.reg").write_text(sys_reg_txt, encoding="ascii")
     (drivers_dst / "pipa_offline_software.reg").write_text(sw_reg_txt, encoding="ascii")
+    if typec_battery or args.cleanup_genpass:
+        (drivers_dst / "pipa_typec_genpass_cleanup.reg").write_text(build_genpass_cleanup_reg(), encoding="ascii")
     existing_unattend.write_text(unattend_xml, encoding="utf-8")
 
     dump_cmd = "\r\n".join(
@@ -609,7 +866,7 @@ def run_staging(args: argparse.Namespace) -> int:
         ]
     )
     (pipa_logs_dir / "dump.cmd").write_text(dump_cmd, encoding="ascii")
-    if args.gpu_stage == "gpu":
+    if effective_gpu_stage == "gpu":
         dump_gpu_cmd = "\r\n".join(
             [
                 "@echo off",
@@ -623,6 +880,10 @@ def run_staging(args: argparse.Namespace) -> int:
             ]
         )
         (pipa_logs_dir / "dump_gpu.cmd").write_text(dump_gpu_cmd, encoding="ascii")
+    if typec_battery:
+        check_dir = win_root / "woa_pipa_check"
+        check_dir.mkdir(parents=True, exist_ok=True)
+        (check_dir / "dump_typec_battery.cmd").write_text(build_dump_typec_battery_cmd(), encoding="ascii")
 
     if args.apply_offline_reg:
         if not shutil.which("hivexregedit"):
@@ -637,6 +898,14 @@ def run_staging(args: argparse.Namespace) -> int:
                         "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\",
                     )
                     apply_hivexregedit(sys_hive, gop_txt, "HKEY_LOCAL_MACHINE\\SYSTEM")
+                if typec_battery or args.cleanup_genpass:
+                    genpass_reg = probe_hivex_genpass_cleanup(
+                        sys_hive,
+                        enable_fast_charge_pump=args.enable_fast_charge_pump,
+                        force_genpass=args.cleanup_genpass,
+                    )
+                    if genpass_reg:
+                        apply_hivexregedit(sys_hive, genpass_reg, "HKEY_LOCAL_MACHINE\\SYSTEM")
                 print(f"Merged offline SYSTEM registry edits into {sys_hive}")
             if sw_hive.is_file():
                 apply_hivexregedit(sw_hive, sw_reg_txt, "HKEY_LOCAL_MACHINE\\SOFTWARE")
@@ -655,6 +924,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--artifacts-dir", help="Path to CI pipa-drivers-arm64 artifact directory")
     ap.add_argument("--staged-dir", help="Path to staged_drivers output from prepare_pipa_gpu_driver.py")
     ap.add_argument("--kona-drivers", help="Path to user-supplied kona_bsp/Drivers directory")
+    ap.add_argument("--kona-root", help="Path to user-supplied kona_bsp root directory (contains Drivers/ and Extensions/)")
     ap.add_argument("--batch", action="append", default=[], help="Driver batch list file (repeatable; defaults to batch_base.txt if --kona-drivers is given)")
     ap.add_argument("--firmware-dir", help="Path to user-supplied pipa_firmware directory (containing touch/ and bt/)")
     ap.add_argument("--touch-fw", help="Directory containing nt36532_csot.bin / nt36532_tianma.bin")
@@ -662,7 +932,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cert-cer", help="Explicit path to pipa_test_cert.cer")
     ap.add_argument("--extra-driver-dir", action="append", default=[], help="Additional driver directory to stage (repeatable)")
     ap.add_argument("--gpu-stage", choices=("none", "deps", "gpu"), default="none", help="Include staged GPU _DEP drivers ('deps') or full qcdx8250_pipa ('gpu')")
+    ap.add_argument("--typec-battery", action="store_true", help="Include Kona Type-C/Battery INFs (batch_typec_battery.txt), custom pipausbc/pipabatt, UsbTypecKeepOn/EnableFastChargePump defaults, and dump_typec_battery.cmd")
+    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery and full --gpu-stage gpu when --gpu-stage is omitted)")
     ap.add_argument("--display-keep-on", type=int, choices=(0, 1), default=1, help="GpuDisplayKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--usb-typec-keep-on", type=int, choices=(0, 1), default=1, help="UsbTypecKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--enable-fast-charge-pump", type=int, choices=(0, 1), default=0, help="EnableFastChargePump registry value for pipabatt (default: 0, safe monitor-only)")
+    ap.add_argument("--cleanup-genpass", action="store_true", help="Stage/merge offline genpass.inf cleanup for ACPI\\QCOM257D and ACPI\\QCOM250D even if hivexregedit --export is unavailable")
     ap.add_argument("--unattend", help=f"Base unattend.xml template (default: {DEFAULT_UNATTEND})")
     ap.add_argument("--password", help="Override local 'pipa' account password in unattend.xml")
     ap.add_argument("--timezone", help="Override Windows TimeZone in unattend.xml")

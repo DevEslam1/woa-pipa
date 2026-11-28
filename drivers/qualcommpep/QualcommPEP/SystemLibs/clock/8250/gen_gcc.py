@@ -256,6 +256,10 @@ def generate(ref_dir: pathlib.Path, out_path: pathlib.Path):
         '    {"gcc_usb3_prim_clkref_en", GCC_KIND_VIRTUAL, 0x%Xu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},'
         % int(gcc_br["gcc_usb3_prim_phy_com_aux_clk"]["halt"], 0)
     )
+    out.append(
+        '    {"gcc_usb_phy_cfg_ahb2phy_clk", GCC_KIND_VIRTUAL, 0x%Xu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},'
+        % int(gcc_br["gcc_usb3_prim_phy_com_aux_clk"]["halt"], 0)
+    )
 
     # --- GPUCC (0x03D90000) ---
     gpu_gmu_di = append_domain(doms, dix, freqs, gpu_rcg, gpu_ft, gpu_pm, "gpu_cc_gmu_clk_src", True)

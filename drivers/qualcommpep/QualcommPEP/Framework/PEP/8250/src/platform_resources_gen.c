@@ -90,9 +90,13 @@ const unsigned int platform_rail_cnt = (unsigned int)(sizeof(platform_rail_names
 const dsdt_route_t platform_routes[] = {
 #if defined(PEP_TARGET_8250)
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_1"},
+    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_2"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_UFS_MEM_CFG"},
+    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_USB3_0"},
     {"ICBID_MASTER_UFS_MEM", "ICBID_SLAVE_EBI1"},
     {"ICBID_MASTER_QUP_1", "ICBID_SLAVE_EBI1"},
+    {"ICBID_MASTER_QUP_2", "ICBID_SLAVE_EBI1"},
+    {"ICBID_MASTER_USB3_0", "ICBID_SLAVE_EBI1"},
 #else
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_DISPLAY_CFG"},
     {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_PRNG"},
@@ -133,6 +137,26 @@ const char* const platform_clock_names[] = {
     "gcc_qupv3_wrap3_s4_clk",
     "gcc_qupv3_wrap_3_m_ahb_clk",
     "gcc_qupv3_wrap_3_s_ahb_clk",
+#if defined(PEP_TARGET_8250)
+    "gcc_aggre_usb3_prim_axi_clk",
+    "gcc_cfg_noc_usb3_prim_axi_clk",
+    "gcc_qupv3_wrap2_core_2x_clk",
+    "gcc_qupv3_wrap2_core_clk",
+    "gcc_qupv3_wrap2_s1_clk",
+    "gcc_qupv3_wrap2_s2_clk",
+    "gcc_qupv3_wrap2_s3_clk",
+    "gcc_qupv3_wrap_2_m_ahb_clk",
+    "gcc_qupv3_wrap_2_s_ahb_clk",
+    "gcc_usb30_prim_master_clk",
+    "gcc_usb30_prim_mock_utmi_clk",
+    "gcc_usb30_prim_sleep_clk",
+    "gcc_usb3_prim_clkref_en",
+    "gcc_usb3_prim_phy_aux_clk",
+    "gcc_usb3_prim_phy_com_aux_clk",
+    "gcc_usb3_prim_phy_pipe_clk",
+    "gcc_usb_phy_cfg_ahb2phy_clk",
+    "usb30_prim_gdsc",
+#endif
     "gcc_ufs_phy_ahb_clk",
     "gcc_ufs_phy_axi_clk",
     "gcc_ufs_phy_gdsc",
@@ -143,7 +167,8 @@ const char* const platform_clock_names[] = {
     "gcc_ufs_phy_tx_symbol_0_clk",
     "gcc_ufs_phy_unipro_core_clk",
 };
-const unsigned int platform_clock_cnt = 33u;
+const unsigned int platform_clock_cnt =
+    (unsigned int)(sizeof(platform_clock_names) / sizeof(platform_clock_names[0]));
 
 const unsigned short platform_tlmm_pins[] = {52u, 53u, 55u, 64u, 65u, 68u, 69u, 86u, 129u, 161u, 164u};
 const unsigned int platform_tlmm_pin_cnt = 11u;

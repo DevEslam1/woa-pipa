@@ -18,7 +18,8 @@ python3 -B /path/to/woa-pipa/acpi/make_pipa_k.py \
     --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
     --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
     --pipa-bt --pipa-btpwr --pipa-bt-own --pipa-wpwr \
-    --pipa-gpu --pipa-pcie --pcie-nopep
+    --pipa-gpu --pipa-pcie --pcie-nopep \
+    --pipa-battery --pipa-typec
 cp /path/to/woa-pipa/acpi/pipa_k/AcpiTables.inf Silicium-ACPI/Platforms/Xiaomi/pipa_k/
 
 # Build RELEASE (Mu-pipa-qpep8250.img) or DEBUG (Mu-pipa-pcie-dbg.img)
@@ -75,6 +76,8 @@ v4.0, main black → main + patch boots Windows.
   - `--pipa-pcie`: Repoints `PCI0._DEP` `QPPX -> PEP0` and remaps PEP0 `PCI0` `TLMMGPIO` `gpio36` (display DVDD) -> `gpio80` (`CLKREQ#`).
   - `--pcie-nopep`: Renames the 3 `PEP0` entries for `\_SB.PCI0` (`PEMC`/`PEMX`/`PEMH`) to `\_SB.PCIZ` so `QualcommPEP` does not power-collapse `pcie_0_gdsc` or PCIe0 clocks on D3.
   - `--pipa-gpu`: Fixes SM8250 `GPU0._CRS` bases and protects Touch SPI `GPIO 8-11` from PEP0 `GPU0` `DISPLAY`.
+  - `--pipa-battery`: Updates `PMBT`/`BFCC` battery design parameters (`8840 mAh`, `34300 mWh`, `3400..4370 mV`), unparks/repurposes `I2C8` as `i2c16` (`QUP2 SE2 @ 0x888000`, GSIV `0x268`, `wrap2_s2`, `QUP_2`, `gpio48/49`), and appends `\_SB.CHG0` (`ACPI\PIPA2597` `bq2597x`/`sc8551` @ `0x66`, 400 kHz, IRQ TLMM `gpio68`).
+  - `--pipa-typec`: Updates `UCP0`/`CON0` (source 5V/3A, sink 5V/3A + 5-9V/5A, DP Alt-Mode `0xFF01`/`0x1C46`), `PTCC` `LDO2_A` (3.1 V), and `CFSA` (`FSA04480` on `\_SB.I2C5` @ `0x42`, 400 kHz, `_STA = 0x0F`); verifies `URS0`; frees GSIV `0x269` on parked `UR18`; adds `\_SB.IC17` (`i2c17` `QUP2 SE3 @ 0x88C000`, GSIV `0x269`, `wrap2_s3`, `QUP_2`, `gpio52/53` in `PEP0.BSRC`) + `\_SB.REDR` (`ACPI\PIPA5169` `PS5169` @ `0x28`, 400 kHz).
 
 ## GPU / Display ACPI patches (`--pipa-gpu`)
 Pass `--pipa-gpu` to `acpi/make_pipa_k.py` (enabled in `.github/workflows/build-uefi.yml`) when building `pipa_k/DSDT.aml` for Adreno 650 (`qcdx8250`) and `QualcommPEP` GPU/display bring-up:

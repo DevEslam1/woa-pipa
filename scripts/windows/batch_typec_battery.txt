@@ -1,0 +1,42 @@
+# Phase 12: Type-C, USB Dual-Role, PMIC Battery & Power Management Kona BSP INFs
+# Paths are exact relative INF paths under kona_bsp\ (matching Kona BSP directory layout).
+#
+# Prerequisites:
+#   1. Base SoC drivers from batch_base.txt (SCM, ACPI, SPMI, GPIO, PMIC Core/Apps/Ext/GPIO,
+#      BAM, GPI, GLINK, RPEN) should already be installed.
+#   2. Tablet DSDT must be built with --pipa-qup --pipa-i2c15 --pipa-battery --pipa-typec
+#      so pipa QUP I2C buses (IC10=i2c11, I2C5=i2c15, i2c16, i2c17) are mapped cleanly and
+#      unused MTP QUP buses stay parked (without these DSDT patches, qci2c8250.inf causes 0x101!).
+#
+# Custom CI-built & test-signed driver packages (from artifacts\pipa-drivers-arm64\, NOT in kona_bsp\):
+#   - qcpep8250\qcpep8250.inf : QualcommPEP SM8250 (QUP2 SE1/SE2/SE3 clocks + ICB QUP_2,
+#                               usb30_prim_gdsc, UsbTypecKeepOn=1 + LDO2_A 3.1V PD PHY vote)
+#   - pipausbc\pipausbc.inf   : Type-C SBU/USB3/DP mux & redriver KMDF SPB driver
+#                               (ACPI\FSA04480 @ i2c15:0x42, ACPI\PIPA5169 @ i2c17:0x28)
+#   - pipabatt\pipabatt.inf   : Fast-charge pump telemetry & safety KMDF SPB driver
+#                               (ACPI\PIPA2597 bq2597x/sc8551 @ i2c16:0x66; EnableFastChargePump=0 default)
+#
+# SAFETY WARNING — DO NOT BLINDLY INSTALL Drivers\USB\UCSI\qcusbcucsi8250.inf:
+#   qcusbcucsi8250.inf binds ONLY ACPI\QCOM25A9 (HID_UCS0 / UCSI). On Xiaomi Pad 6 (pipa),
+#   QCOM25A9 is NOT active in the DSDT; Type-C uses PMIC Type-C Controller (PTCC / ACPI\QCOM2582)
+#   and UCM-TCPM Port Manager (UCP0 / ACPI\QCOM257D). Do NOT install qcusbcucsi8250.inf unless
+#   ACPI\QCOM25A9 is explicitly verified active on your target build, or test carefully in isolation.
+
+# --- I2C Controller & PMIC ADC Dependencies ---
+Drivers\SOC\I2C\qci2c8250.inf
+Drivers\SOC\VoltageCurrentMonitoring\qcadc8250.inf
+
+# --- PM8150B Battery, Fuel Gauge & Battery Current Limiter ---
+Drivers\Battery\BatteryManager\qcbattmngr8250.inf
+Drivers\Battery\BatteryMiniclass\qcbattminiclass8250.inf
+Drivers\Battery\BatteryCurrentLimiter\qcfgbcl8250.inf
+Extensions\PMIC\BatteryCurrentLimiter\qcfgbclext8250.inf
+
+# --- PMIC Type-C Controller, UCM-TCPM & USB Dual-Role / Host / Function / Audio ---
+Drivers\SOC\PMIC\TypeCController\qcpmictcc8250.inf
+Drivers\USB\TypeCPortManager\qcusbctcpm8250.inf
+Extensions\USB\DualRoleExtension\qcursext.inf
+Drivers\USBHost\QcXhciFilter8250.inf
+Drivers\USBFn\SuperSpeedController\qcusbfn8250.inf
+Drivers\USBFn\SuperSpeedFilter\QcUsbFnSsFilter8250.inf
+Drivers\USB\USBAudio\QcUSBAudio8250.inf

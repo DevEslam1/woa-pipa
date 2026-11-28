@@ -5,6 +5,8 @@
 static const molokai_gdsc_location_t verified[] = {
     {"ufs_phy_gdsc", OEM_UFS_PHY_DOMAIN_ID, GCC_WINDOW_PHYS, GCC_WINDOW_BYTES, 0x77004u,
      UINT64_C(0x00177004), RAIL_VDD_CX | RAIL_VDD_MX, 1u},
+    {"usb30_prim_gdsc", 0x00020029u, GCC_WINDOW_PHYS, GCC_WINDOW_BYTES, 0xF004u,
+     UINT64_C(0x0010F004), RAIL_VDD_CX | RAIL_VDD_MX, 0u},
     {"disp_cc_mdss_core_gdsc", 0x00020006u, DISP_CC_PHYS, DISP_CC_BYTES, DISP_CORE_GDSCR_OFFSET,
      DISP_CORE_GDSCR_PHYS, RAIL_VDD_MM | RAIL_VDD_MX, 0u},
     {"mdss_core_gdsc", 0x00020006u, DISP_CC_PHYS, DISP_CC_BYTES, DISP_CORE_GDSCR_OFFSET,

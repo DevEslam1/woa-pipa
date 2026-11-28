@@ -219,6 +219,7 @@ const gcc_clock_t gcc_clocks[] = {
     {"gcc_qupv3_wrap0_s6_clk", GCC_KIND_VOTE, 0x1772Cu, 0x52008u, 0x10000u, 35, 0x0u, 0x0u, CLOCK_CTL_GCC},
     {"gcc_video_axic_clk", GCC_KIND_VIRTUAL, 0xB024u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
     {"gcc_usb3_prim_clkref_en", GCC_KIND_VIRTUAL, 0xF058u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
+    {"gcc_usb_phy_cfg_ahb2phy_clk", GCC_KIND_VIRTUAL, 0xF058u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GCC},
     {"gpu_cc_ahb_clk", GCC_KIND_REQ, 0x1078u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
     {"gpu_cc_crc_ahb_clk", GCC_KIND_BRANCH, 0x107Cu, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},
     {"gpu_cc_cx_apb_clk", GCC_KIND_BRANCH, 0x1088u, 0x0u, 0x0u, -1, 0x0u, 0x0u, CLOCK_CTL_GPUCC},

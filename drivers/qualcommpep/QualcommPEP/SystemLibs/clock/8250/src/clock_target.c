@@ -50,6 +50,15 @@ static const clock_config_rule_t config_rules[] = {
     {"video_cc_mvs1_core_clk", 0x14u, 0xDF4u, 0u},
     {"video_cc_mvsc_core_clk", 0x12u, 0xC34u, 0u},
     {"video_cc_mvsc_core_clk", 0x14u, 0xC34u, 0u},
+    /* SM8250 USB30_PRIM/SEC DSDT CLOCK_OP_CFG selectors (0x08/0x0C): software-verified CBCR. */
+    {"gcc_usb30_prim_sleep_clk", 0x08u, 0xF018u, 0u},
+    {"gcc_usb30_prim_sleep_clk", 0x0Cu, 0xF018u, 0u},
+    {"gcc_usb3_prim_phy_com_aux_clk", 0x08u, 0xF058u, 0u},
+    {"gcc_usb3_prim_phy_pipe_clk", 0x08u, 0xF05Cu, 0u},
+    {"gcc_usb30_sec_sleep_clk", 0x08u, 0x10018u, 0u},
+    {"gcc_usb30_sec_sleep_clk", 0x0Cu, 0x10018u, 0u},
+    {"gcc_usb3_sec_phy_com_aux_clk", 0x08u, 0x10058u, 0u},
+    {"gcc_usb3_sec_phy_pipe_clk", 0x08u, 0x1005Cu, 0u},
 #endif
 };
 

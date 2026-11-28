@@ -717,6 +717,7 @@ const clock_entry_t clocks[] = {
     {"disp_cc_mdss_dp_pixel_clk", "ClockDomain_DISPCC_DISPCCDP", 0u, "0x0", "0x0"},
     {"disp_cc_mdss_rot_clk", "ClockDomain_DISPCC_DISPCCMDSSMDP", 0u, "0x0", "0x0"},
     {"gcc_usb3_prim_clkref_en", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
+    {"gcc_usb_phy_cfg_ahb2phy_clk", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
     {"gcc_video_axic_clk", "ClockDomain_GCC_SM8250", 0u, "0x0", "0x0"},
     {"gpu_cc_crc_ahb_clk", "ClockDomain_GPUCC_GPUCCHUB", 0u, "0x0", "0x0"},
     {"gpu_cc_cx_snoc_dvm_clk", "ClockDomain_GCC_CLOCKDRIVERGENXO", 0u, "0x0", "0x0"},

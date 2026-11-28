@@ -1,0 +1,55 @@
+.echo ===== PIPA TYPE-C & BATTERY WATCH (Phase 12 KDNET) =====
+.echo Enabling IHVDRIVER debug prints and Type-C / Battery / QUP2 / USB breakpoints
+.echo WARNING: If KDNET-over-USB is active, URS0 shows CM_PROB_USED_BY_DEBUGGER (normal).
+.echo          Disable KDNET (RUN_PHASE9_KD_OFF.bat) when testing USB host/device role switch.
+ed nt!Kd_IHVDRIVER_Mask 0xf
+
+$$ Watch QualcommPEP, I2C, GPIO, Type-C, Battery, and custom SPB drivers load
+sxe ld qcpep.sys
+sxe ld qci2c8250.sys
+sxe ld qcgpio8250.sys
+sxe ld qcadc8250.sys
+sxe ld qcpmictcc8250.sys
+sxe ld qcusbctcpm8250.sys
+sxe ld UcmTcpciCx.sys
+sxe ld UcmCx.sys
+sxe ld qcbattmngr8250.sys
+sxe ld qcbattminiclass8250.sys
+sxe ld qcfgbcl8250.sys
+sxe ld QcXhciFilter8250.sys
+sxe ld QcUsbFnSs8250.sys
+sxe ld QcUsbFnSsFilter8250.sys
+sxe ld QcUSBAudio8250.sys
+sxe ld pipausbc.sys
+sxe ld pipabatt.sys
+
+$$ Break on DriverEntry / start failures in custom Type-C & Battery drivers (resolve after module load)
+.echo After pipausbc.sys / pipabatt.sys load, run:
+.echo   bp pipausbc!DriverEntry
+.echo   bp pipausbc!PipaUsbcPrepareHardware
+.echo   bp pipabatt!DriverEntry
+.echo   bp pipabatt!PipaBattPrepareHardware
+.echo   bp qcusbctcpm8250!DriverEntry
+
+$$ Physical MMIO register inspection aliases (GCC @ 0x00100000, USB30_PRIM @ 0x0A600000, QUP2 SE1..3)
+aS usbclk !dd [uc] 0x0010F000 L20
+aS qup2vote !dd [uc] 0x00152010 L4
+aS qup2se !dd [uc] 0x0011E138 L4; !dd [uc] 0x0011E268 L4; !dd [uc] 0x0011E398 L4
+aS dwc3 !dd [uc] 0x0A600000 L20
+
+.echo Currently loaded Qualcomm / Type-C / Battery / PIPA modules:
+lm m qc*
+lm m pipa*
+lm m ucm*
+lm m batt*
+
+.echo Physical register inspection helpers (run at break when clocks are active):
+.echo   GCC USB30_PRIM (0x0010F000): !dd [uc] 0x0010F000 L20   (gdsc=+0x04, master=+0x10, sleep=+0x18, mock_utmi=+0x1C, phy_aux=+0x54..5C)
+.echo   GCC QUP2 Vote  (0x00152010): !dd [uc] 0x00152010 L4    (bit0=wrap2_core, bit1=s_ahb, bit2=m_ahb, bit3=core_2x, bit5=s1, bit6=s2, bit7=s3)
+.echo   GCC QUP2 SE1..3 CBCRs      : !dd [uc] 0x0011E13C L1   (i2c15); !dd [uc] 0x0011E26C L1 (i2c16); !dd [uc] 0x0011E39C L1 (i2c17)
+.echo   QUP2 SE MMIO bases         : i2c15=0x00884000, i2c16=0x00888000, i2c17=0x0088C000
+.echo   DWC3 USB30_PRIM            : !dd [uc] 0x0A600000 L20
+.echo   WDF IFR logs (if loaded)   : !wdfkd.wdflogdump pipausbc; !wdfkd.wdflogdump pipabatt; !wdfkd.wdflogdump qcusbctcpm8250
+.echo   PnP node check (QCOM257D)  : !devnode 0 1 ACPI\QCOM257D
+.echo Break filters armed. Press g to continue.
+g

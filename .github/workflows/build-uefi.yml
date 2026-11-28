@@ -54,7 +54,8 @@ jobs:
             --ufs-rails --ufs-dep-scm --pkg-fix --qpep-crs \
             --pipa-qup --pipa-i2c15 --pipa-bklt --pipa-spi4 \
             --pipa-bt --pipa-btpwr --pipa-bt-own --pipa-wpwr \
-            --pipa-gpu --pipa-pcie --pcie-nopep
+            --pipa-gpu --pipa-pcie --pcie-nopep \
+            --pipa-battery --pipa-typec
           cp "$GITHUB_WORKSPACE/acpi/pipa_k/AcpiTables.inf" Silicium-ACPI/Platforms/Xiaomi/pipa_k/
 
       - name: Install Mu-Silicium build environment

@@ -167,6 +167,13 @@ typedef struct owners {
         domain_rails_t rails;
         fs_votes_t votes;
     } extra_domains[4]; /* SM8250: cx_gdsc, mvsc_gdsc, mvs0_gdsc, mvs1_gdsc */
+#if defined(PEP_TARGET_8250)
+    struct {
+        fs_gdsc_driver_t driver;
+        domain_rails_t rails;
+        fs_votes_t votes;
+    } usb_domain; /* SM8250: usb30_prim_gdsc */
+#endif
     struct {
         char path[256];
         uint32_t action;
@@ -176,8 +183,10 @@ typedef struct owners {
     } wa_gemnoc;
     BOOLEAN gpu_display_keep_on;
     BOOLEAN pcie_keep_on;
+    BOOLEAN usb_typec_keep_on;
     BOOLEAN wcn_vote_ldo16a;
     BOOLEAN wcn_ldo16a_voted;
+    BOOLEAN usb_ldo2a_voted;
     PCALLBACK_OBJECT domain_notification;
     ufs_native_scope_t ufs_native;
     group_vote_t* ufs_group_votes[2]; /* desc sets 1 and 2 */
@@ -397,6 +406,17 @@ static int is_pcie0_clock_name(const char* name)
             strcmp(name, "pcie_0_gdsc") == 0);
 }
 
+static int is_usb_typec_clock_name(const char* name)
+{
+    return name &&
+           (strncmp(name, "gcc_usb30_prim_", 15) == 0 ||
+            strncmp(name, "gcc_usb3_prim_", 14) == 0 ||
+            strcmp(name, "gcc_aggre_usb3_prim_axi_clk") == 0 ||
+            strcmp(name, "gcc_cfg_noc_usb3_prim_axi_clk") == 0 ||
+            strcmp(name, "gcc_usb_phy_cfg_ahb2phy_clk") == 0 ||
+            strcmp(name, "usb30_prim_gdsc") == 0);
+}
+
 static int is_keep_on_clock(const owners_t* o, const gcc_clock_t* clock)
 {
     if (!o || !clock)
@@ -406,6 +426,9 @@ static int is_keep_on_clock(const owners_t* o, const gcc_clock_t* clock)
         return 1;
     if (o->pcie_keep_on && clock->controller == CLOCK_CTL_GCC &&
         is_pcie0_clock_name(clock->name))
+        return 1;
+    if (o->usb_typec_keep_on && clock->controller == CLOCK_CTL_GCC &&
+        is_usb_typec_clock_name(clock->name))
         return 1;
     return 0;
 }
@@ -1935,6 +1958,12 @@ static uint32_t clock_cfg_selector(const char* clock_name)
         return UFS_ICE_CONFIG_FORCE_ON;
     if (clock_config_rule(clock_name, 0x14u))
         return 0x14u;
+    if (clock_config_rule(clock_name, 0x08u))
+        return 0x08u;
+    if (clock_config_rule(clock_name, 0x0Cu))
+        return 0x0Cu;
+    if (clock_config_rule(clock_name, 0x12u))
+        return 0x12u;
     return 0u;
 }
 
@@ -3059,6 +3088,38 @@ done:
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                         "footswitch: domain=%s client owner unavailable", extra[i].domain);
     }
+    {
+        static const domain_rail_spec_t usb_prim = {"usb30_prim_gdsc",
+                                                    "usb30_prim",
+                                                    {"cx.lvl", "mx.lvl"},
+                                                    {0x40u, 0x40u},
+                                                    RAIL_VDD_CX | RAIL_VDD_MX};
+        fs_gdsc_driver_t* driver = &o->usb_domain.driver;
+        domain_rails_t* supply = &o->usb_domain.rails;
+        fs_votes_t* votes = &o->usb_domain.votes;
+        RtlZeroMemory(&rails, sizeof(rails));
+        if (!votes->bound && !driver->bound &&
+            native_domain_owns(o, usb_prim.domain, o->os_rsc_lease.owner_epoch) &&
+            molokai_gdsc_location(usb_prim.domain, &location)) {
+            if (!domain_rails_bind(supply, &usb_prim, &io, o->os_rsc_lease.owner_epoch) ||
+                !domain_rails_provider(supply, &rails) ||
+                !fs_gdsc_init_window_with_rails(driver, &o->gcc_io, usb_prim.domain,
+                                                location.native_clock_id,
+                                                location.controller_physical,
+                                                location.controller_bytes, o, native_domain_owns,
+                                                o->os_rsc_lease.owner_epoch, &rails)) {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                            "footswitch: domain=%s provider unavailable", usb_prim.domain);
+            } else {
+                driver->notify_ctx = o;
+                driver->notify = o->domain_notification ? native_domain_notify : NULL;
+                fs_gdsc_set_keep_on(driver, o->usb_typec_keep_on ? 1u : 0u);
+                if (!fs_votes_bind(votes, driver))
+                    TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                                "footswitch: domain=%s client owner unavailable", usb_prim.domain);
+            }
+        }
+    }
 #endif
     owners_unlock(o);
 }
@@ -3068,7 +3129,11 @@ static fs_votes_t* native_domain_votes(owners_t* o, const char* name)
     fs_votes_t* domains[] = {
         &o->ufs_domain_votes,      &o->display_domain_votes,  &o->pcie_domains[0].votes,
         &o->pcie_domains[1].votes, &o->extra_domains[0].votes, &o->extra_domains[1].votes,
-        &o->extra_domains[2].votes, &o->extra_domains[3].votes};
+        &o->extra_domains[2].votes, &o->extra_domains[3].votes,
+#if defined(PEP_TARGET_8250)
+        &o->usb_domain.votes,
+#endif
+    };
     ULONG i;
     for (i = 0u; i < RTL_NUMBER_OF(domains); ++i)
         if (domains[i]->bound && !domains[i]->quarantined &&
@@ -3257,6 +3322,20 @@ static int native_domains_retained(const owners_t* o)
             if (votes->clients[j].used)
                 return 1;
     }
+#if defined(PEP_TARGET_8250)
+    {
+        const fs_gdsc_driver_t* driver = &o->usb_domain.driver;
+        const fs_votes_t* votes = &o->usb_domain.votes;
+        const domain_rails_t* rails = &o->usb_domain.rails;
+        if (driver->quarantined || driver->npa.quarantined || votes->quarantined ||
+            rails->held || rails->quarantined || votes->restore[0].bound ||
+            votes->restore[1].bound)
+            return 1;
+        for (ULONG j = 0u; j < FS_VOTE_CLIENTS; ++j)
+            if (votes->clients[j].used)
+                return 1;
+    }
+#endif
     if (o->wa_gemnoc.active)
         return 1;
     if (o->display.quarantined || o->display_rails.held || o->display_rails.quarantined ||
@@ -4841,6 +4920,7 @@ static owners_t* owners_create(VOID)
     o->videocc_io.write32 = videocc_write;
     o->gpu_display_keep_on = (registry_query_u_long(L"GpuDisplayKeepOn", 1u) != 0u);
     o->pcie_keep_on = (registry_query_u_long(L"PcieKeepOn", 1u) != 0u);
+    o->usb_typec_keep_on = (registry_query_u_long(L"UsbTypecKeepOn", 1u) != 0u);
     o->wcn_vote_ldo16a = (registry_query_u_long(L"WcnVoteLdo16a", 1u) != 0u);
     o->display.clocks = o->gcc_io;
     o->display.clocks.read32 = dispcc_read32;
@@ -6281,6 +6361,20 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
                             "wcn: rail PPP_RESOURCE_ID_LDO16_A vote (3024000uV) ok=%d", wok);
             }
         }
+        if (o->usb_typec_keep_on) {
+            /* pm8150b_typec PD PHY / USB30_PRIM LDO2_A: 3100000 uV (3.1V) HPM active vote */
+            static const uint32_t ldo2a_fields[5] = {RAIL_TYPE_LDO, 3100000u, 1u, 4u, 0u};
+            int uok = win_io_rail_vote(&inst->io, "\\_SB.PEP0.USB", "PPP_RESOURCE_ID_LDO2_A",
+                                       ldo2a_fields);
+            o->usb_ldo2a_voted = uok ? TRUE : FALSE;
+            if (uok) {
+                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                            "usb: rail PPP_RESOURCE_ID_LDO2_A vote (3100000uV) ok=%d", uok);
+            } else {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                            "usb: rail PPP_RESOURCE_ID_LDO2_A vote (3100000uV) ok=%d", uok);
+            }
+        }
 #endif
         trace_report(&inst->core);
         result = STATUS_SUCCESS;
@@ -6486,6 +6580,11 @@ NTSTATUS hw_backend_win_d0_quiesce(_In_ WDFDEVICE dev)
                     (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.WCN",
                                                "PPP_RESOURCE_ID_LDO16_A");
                     o->wcn_ldo16a_voted = FALSE;
+                }
+                if (o->usb_ldo2a_voted) {
+                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.USB",
+                                               "PPP_RESOURCE_ID_LDO2_A");
+                    o->usb_ldo2a_voted = FALSE;
                 }
 #endif
                 if (!owners_lock(o)) {

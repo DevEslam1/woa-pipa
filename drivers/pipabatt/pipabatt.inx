@@ -1,0 +1,62 @@
+;
+; pipabatt.inf - TI BQ25970 / Southchip SC8551 Fast-Charge Pump (Xiaomi Pad 6 / pipa)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = pipabatt.cat
+DriverVer   = 11/28/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipabatt.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = PipaBatt_Inst, ACPI\PIPA2597
+
+[PipaBatt_Inst.NT]
+CopyFiles = PipaBatt_Files
+
+[PipaBatt_Files]
+pipabatt.sys
+
+[PipaBatt_Inst.NT.HW]
+AddReg = PipaBatt_HW
+
+[PipaBatt_HW]
+; Safe-by-default: keep fast-charge pump switching disabled unless explicitly set to 1
+HKR,,EnableFastChargePump,0x00010001,0
+HKR,,PollIntervalMs,0x00010001,2000
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"
+
+[PipaBatt_Inst.NT.Services]
+AddService = pipabatt, 0x00000002, PipaBatt_Svc
+
+[PipaBatt_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pipabatt.sys
+
+[PipaBatt_Inst.NT.Wdf]
+KmdfService = pipabatt, PipaBatt_Wdf
+
+[PipaBatt_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "woa-pipa"
+Disk = "pipabatt install disk"
+Desc = "pipa Battery & Fast-Charge Pump (BQ25970/SC8551)"

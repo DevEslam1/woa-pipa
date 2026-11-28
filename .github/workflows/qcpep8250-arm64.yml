@@ -101,7 +101,7 @@ jobs:
             Select-String -Path $targetsFile -Pattern 'InfVerif' -Context 2,4 | Select-Object -First 3
           }
 
-      - name: Build all 5 ARM64 drivers
+      - name: Build all 7 ARM64 drivers
         shell: pwsh
         run: |
           $targets = @(
@@ -109,7 +109,9 @@ jobs:
             'drivers\ktz8866\ktz8866.vcxproj',
             'drivers\nt36532spi\nt36532spi.vcxproj',
             'drivers\pipapwr\pipapwr.vcxproj',
-            'drivers\pipabt\pipabt.vcxproj'
+            'drivers\pipabt\pipabt.vcxproj',
+            'drivers\pipausbc\pipausbc.vcxproj',
+            'drivers\pipabatt\pipabatt.vcxproj'
           )
           foreach ($proj in $targets) {
             Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
@@ -151,7 +153,9 @@ jobs:
             @{ Name = 'ktz8866';    Root = 'drivers\ktz8866';                       Sys = 'ktz8866.sys';    Inf = 'ktz8866.inf';    Cat = 'ktz8866.cat' },
             @{ Name = 'nt36532spi'; Root = 'drivers\nt36532spi';                    Sys = 'nt36532spi.sys'; Inf = 'nt36532spi.inf'; Cat = 'nt36532spi.cat' },
             @{ Name = 'pipapwr';    Root = 'drivers\pipapwr';                       Sys = 'pipapwr.sys';    Inf = 'pipapwr.inf';    Cat = 'pipapwr.cat' },
-            @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' }
+            @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' },
+            @{ Name = 'pipausbc';   Root = 'drivers\pipausbc';                      Sys = 'pipausbc.sys';   Inf = 'pipausbc.inf';   Cat = 'pipausbc.cat' },
+            @{ Name = 'pipabatt';   Root = 'drivers\pipabatt';                      Sys = 'pipabatt.sys';   Inf = 'pipabatt.inf';   Cat = 'pipabatt.cat' }
           )
 
           foreach ($d in $drivers) {

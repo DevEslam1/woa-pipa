@@ -32,9 +32,144 @@ edits, but every HID was renamed QCOM25xx -> QCOM05xx, so no WOA-Project Kona BS
      DISPLAY (Component 0) FSTATE 1 TLMMGPIO pin 0x08 -> 0x42 (pipa gpio66 sde_te/mdp_vsync)
      to protect Touch SPI (GPIO 8-11).
 
-Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu]
+  (--pipa-battery) Updates PMBT/BFCC battery design specs for pipa (8840 mAh / 34300 mWh,
+     3400..4370 mV, single-cell PM8150B Li-Ion), unparks/repurposes I2C8 as i2c16 (QUP2 SE2
+     @0x888000, GSIV 0x268, wrap2_s2, QUP_2, gpio48/49), and appends \\_SB.CHG0 (PIPA2597
+     bq2597x/sc8551 @0x66, 400 kHz, IRQ TLMM gpio68).
+
+  (--pipa-typec) Updates UCP0/CON0 (source 5V/3A, sink 5V/3A + 5-9V/5A, DP Alt-Mode SVID 0xFF01
+     VDO 0x00001C46), PTCC LDO2_A (3.1 V), CFSA (FSA04480 @0x42 on I2C5, 400 kHz, _STA=0x0F),
+     adds \\_SB.IC17 (i2c17 QUP2 SE3 @0x88C000, GSIV 0x269, wrap2_s3, QUP_2, gpio52/53 in PEP0)
+     freeing GSIV 0x269 from parked UR18, and appends \\_SB.REDR (PIPA5169 PS5169 @0x28, 400 kHz).
+
+Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu] [--pipa-battery] [--pipa-typec]
 """
-import sys, re
+import sys, re, struct
+
+
+def aml_dec_pkglen(b, off):
+    """Decode an ACPI AML PkgLength at off -> (pkg_len, encoded_byte_count)."""
+    b0 = b[off]
+    nf = b0 >> 6
+    if nf == 0:
+        return (b0 & 0x3F), 1
+    val = b0 & 0x0F
+    for k in range(nf):
+        val |= b[off + 1 + k] << (4 + 8 * k)
+    return val, 1 + nf
+
+
+def aml_enc_pkglen_fixed(plen, nb):
+    """Encode pkg_len using an exact nb-byte AML PkgLength representation."""
+    if nb == 1:
+        assert 0 <= plen < 64, f'PkgLength {plen} overflows 1 byte'
+        return bytes([plen])
+    limits = {2: 1 << 12, 3: 1 << 20, 4: 1 << 28}
+    assert nb in limits and 0 <= plen < limits[nb], f'PkgLength {plen} overflows {nb} bytes'
+    nf = nb - 1
+    out = bytearray([((nf & 3) << 6) | (plen & 0x0F)])
+    rest = plen >> 4
+    for _ in range(nf):
+        out.append(rest & 0xFF)
+        rest >>= 8
+    return bytes(out)
+
+
+def aml_enc_pkglen(body_len):
+    """Encode minimal AML PkgLength whose total includes its own header length."""
+    for nb, limit in ((1, 64), (2, 1 << 12), (3, 1 << 20), (4, 1 << 28)):
+        if body_len + nb < limit:
+            return aml_enc_pkglen_fixed(body_len + nb, nb)
+    raise ValueError(f'AML body too large: {body_len}')
+
+
+def aml_wrap(prefix, body):
+    """Wrap AML body bytes with opcode prefix and computed PkgLength."""
+    return prefix + aml_enc_pkglen(len(body)) + body
+
+
+def aml_const_int(val):
+    """Encode an ACPI AML integer literal."""
+    if val == 0:
+        return b'\x00'
+    if val == 1:
+        return b'\x01'
+    if val <= 0xFF:
+        return b'\x0a' + bytes([val])
+    if val <= 0xFFFF:
+        return b'\x0b' + struct.pack('<H', val)
+    return b'\x0c' + struct.pack('<I', val)
+
+
+def aml_resource_template(items):
+    """Build an ACPI ResourceTemplate Buffer including EndTag."""
+    buf = items + b'\x79\x00'
+    return aml_wrap(b'\x11', aml_const_int(len(buf)) + buf)
+
+
+def aml_i2c_serial_bus_v2(addr, speed_hz, ctrl_path):
+    """Encode an I2cSerialBusV2 ResourceConsumer 7-bit Exclusive descriptor."""
+    tail = ctrl_path + b'\x00'
+    payload = (b'\x01\x00\x01\x02\x00\x00\x01\x06\x00' +
+               struct.pack('<IH', speed_hz, addr) + tail)
+    assert len(payload) == 15 + len(tail)
+    return b'\x8e' + struct.pack('<H', len(payload)) + payload
+
+
+def aml_gpio_int_gio0(pin):
+    """Encode GpioInt(Edge, ActiveLow, Exclusive, PullUp, 0, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
+    src = b'\\_SB.GIO0\x00'
+    payload = (b'\x01\x00\x01\x00\x03\x00\x01\x00\x00\x00\x00' +
+               struct.pack('<HBHHHH', 0x0017, 0, 0x0019, 0x0023, 0, pin) +
+               src)
+    assert len(payload) == 32, f'GpioInt payload len={len(payload)}'
+    return b'\x8c' + struct.pack('<H', len(payload)) + payload
+
+
+def find_device_op(b, name4, suffix=b'\x08_HID'):
+    """Locate a DeviceOp (5B 82 PkgLength name4+suffix) -> (dev_op_off, pkglen_off, nb, dev_end)."""
+    hits = []
+    pos = 0
+    sig = name4 + suffix
+    while True:
+        k = b.find(sig, pos)
+        if k < 0:
+            break
+        for nfollow in range(4):
+            p = k - (1 + nfollow) - 2
+            if p >= 0 and b[p] == 0x5B and b[p + 1] == 0x82 and (b[p + 2] >> 6) == nfollow:
+                plen, nb = aml_dec_pkglen(b, p + 2)
+                assert nb == 1 + nfollow
+                hits.append((p, p + 2, nb, p + 2 + plen))
+                break
+        pos = k + 1
+    assert len(hits) == 1, f'Device({name4.decode()}) match count={len(hits)}'
+    return hits[0]
+
+
+def aml_splice_in_sb(d, enclosing_pkglen_offs, start, old_len, new_bytes):
+    """Replace d[start:start+old_len] and update enclosing PkgLengths + Scope(\\_SB) + table length."""
+    b = bytes(d)
+    assert b[0x24] == 0x10, 'unexpected Scope(\\_SB) opcode at 0x24'
+    sb_plen, sb_nb = aml_dec_pkglen(b, 0x25)
+    assert b[0x25 + sb_nb:0x25 + sb_nb + 5] == b'\\_SB_', 'unexpected Scope(\\_SB) target'
+    sb_end = 0x25 + sb_plen
+    assert 0x25 < start and start + old_len <= sb_end, 'splice outside Scope(\\_SB)'
+    delta = len(new_bytes) - old_len
+    d[start:start + old_len] = new_bytes
+    for off in list(enclosing_pkglen_offs) + [0x25]:
+        assert off < start, f'enclosing PkgLength {off:#x} not before splice {start:#x}'
+        old_plen, nb = aml_dec_pkglen(d, off)
+        d[off:off + nb] = aml_enc_pkglen_fixed(old_plen + delta, nb)
+    d[4:8] = len(d).to_bytes(4, 'little')
+
+
+def append_sb_device(d, dev_bytes):
+    """Append Scope(\\_SB) { <dev_bytes> } at top level and update DefinitionBlock length."""
+    blk = aml_wrap(b'\x10', b'\\_SB_' + dev_bytes)
+    d.extend(blk)
+    d[4:8] = len(d).to_bytes(4, 'little')
+
 
 def main():
     if len(sys.argv) < 3:
@@ -97,7 +232,6 @@ def main():
         # pipa uses QUP1 SE3 (i2c11 @0xA8C000: KTZ8866 backlight, haptics) - not the Kona MTP buses.
         # Repurpose IC10 (QUP1 SE1 @0xA84000) as i2c11 in place, and park I2C5/I2C8/SPI4
         # (SEs that are touch-SPI/unused on pipa) by renaming their _HID so no driver binds.
-        import struct
         b = bytes(d)
         def one(pat, what):
             assert b.count(pat) == 1, f'{what}: {b.count(pat)} matches'
@@ -131,7 +265,6 @@ def main():
     if '--pipa-btpwr' in sys.argv:
         # BTH0 PEP D0/D3 votes carry Kona MTP WCN rails; pipa's QCA6390 PMU needs L16A (3.0V vddasd).
         # Swap LDO11_C (unused on pipa) -> LDO16_A in the BTH0 entries; D0 voltage 3.3V -> 3.024V.
-        import struct
         b = bytes(d)
         k = b.find(b'\\_SB.BTH0\x00'); k = b.find(b'\\_SB.BTH0\x00', k + 1)
         k2 = b.find(b'\\_SB.BTH0\x00', k + 1)
@@ -146,7 +279,6 @@ def main():
         print(f'BTH0 PEP rails: LDO11_C -> LDO16_A (x{n}), 3.024V')
     if '--pipa-i2c15' in sys.argv:
         # Repurpose I2C5 (QUP0 SE4 @0x890000) as pipa i2c15 (QUP2 SE1 @0x884000: fsa4480, smb1390, hl6111r)
-        import struct
         b = bytes(d)
         i = b.find(b'\x86\x09\x00\x01' + struct.pack('<I', 0x890000)); assert i > 0 and b.count(b'\x86\x09\x00\x01' + struct.pack('<I', 0x890000)) == 1, 'I2C5 mem'
         d[i+4:i+8] = struct.pack('<I', 0x884000)
@@ -175,7 +307,6 @@ def main():
         # QualcommPEP (SM8250 build) needs the RSC DRV2 window and AOP MSGRAM as PEP0 memory
         # resources. Replace 4 PEP0 interrupts unused by QualcommPEP (0xA1,0x1A5,0x40,0x41;
         # 36 bytes) with 3 Memory32Fixed descriptors (36 bytes) - same length, in place.
-        import struct
         ints = b''.join(b'\x89\x06\x00' + bytes([f]) + b'\x01' + struct.pack('<I', v)
                         for f, v in [(0x01, 0xA1), (0x03, 0x1A5), (0x01, 0x40), (0x01, 0x41)])
         mem = b''.join(b'\x86\x09\x00\x01' + struct.pack('<II', a, n)
@@ -186,7 +317,6 @@ def main():
     if '--pipa-spi4' in sys.argv:
         # Repurpose SPI4 (Kona QUP2 SE17 @0x88C000) as pipa touch SPI: QUP0 SE4 @0x990000,
         # GIC SPI 0x25D -> GSIV 0x27D, gcc_qupv3_wrap0_s4_clk, pins gpio8-11 func qup4 (1).
-        import struct
         b = bytes(d)
         mem = b'\x86\x09\x00\x01' + struct.pack('<II', 0x88C000, 0x4000)
         assert b.count(mem) == 1, 'SPI4 mem'; i = b.index(mem); d[i+4:i+8] = struct.pack('<I', 0x990000)
@@ -226,7 +356,6 @@ def main():
     if '--pipa-bt' in sys.argv:
         # Bluetooth UART: Kona UR18 (0xC8C000, QUP2 SE3 descriptor) -> pipa uart6 = QUP0 SE6 @0x998000,
         # GIC SPI 607 -> GSIV 0x27F, gcc_qupv3_wrap0_s6_clk, ICB QUP_0. Pins gpio16-19 are set by pipapwr.
-        import struct
         b = bytes(d)
         mem = b'\x86\x09\x00\x01' + struct.pack('<II', 0xC8C000, 0x4000)
         assert b.count(mem) == 1, 'UR18 mem'; i = b.index(mem); d[i+4:i+8] = struct.pack('<I', 0x998000)
@@ -259,7 +388,6 @@ def main():
             assert pos > 0 and bytes(d).count(dev + b'\x08_HID\x0d' + hid) == 1, f'{dev} _HID'
             q = pos + len(dev) + 6; d[q:q+8] = b'QCOMFFFF'
         # a parked ACPI device still claims its _CRS interrupt: give UR18 back its Kona IRQ so WPWR owns 0x27F
-        import struct
         b = bytes(d); irq = b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x27F)
         assert b.count(irq) == 1, 'UR18 irq 0x27F'
         i = b.index(irq); d[i+5:i+9] = struct.pack('<I', 0x269)
@@ -297,7 +425,6 @@ def main():
         #    (AINF/BINF resource order, ENGS/EBUF topology, and PMCL P004 670 MHz OPP are already valid.)
         # 2. Repoint PEP0 GPU0 DISPLAY (Component 0) FSTATE 1 TLMMGPIO pin 0x08 -> 0x42 (pipa gpio66
         #    sde_te/mdp_vsync per vendor_boot_01.dts & mainline dts) to protect Touch SPI (GPIO 8-11).
-        import struct
         b = bytes(d)
         sig = b'GPU0\x08_HID\rQCOM253A\x00'
         assert b.count(sig) == 1, 'GPU0 device'
@@ -377,6 +504,266 @@ def main():
             d[hit + 13] = sde_te_gpio
             t = hit + len(tlmm_pat)
         print(f'pipa gpu: GPU0 _CRS SM8250 bases ({patched_bases} edits); PEP0 DISPLAY TLMMGPIO 0x08 -> {sde_te_gpio:#x} (x2)')
+    if '--pipa-battery' in sys.argv:
+        # 1. Update pipa battery design capacity/energy/voltages (8840 mAh, 34300 mWh, 3400..4370 mV,
+        #    single-cell PM8150B Li-Ion) in-place cleanly preserving AML package counts/types.
+        batt_patches = (
+            (b'BFCC\x0b' + struct.pack('<H', 0x8598), b'BFCC\x0b' + struct.pack('<H', 0x85FC), 'BFCC 34300 mWh'),
+            (b'VNOM\x0b' + struct.pack('<H', 0x0ED8), b'VNOM\x0b' + struct.pack('<H', 0x0F28), 'VNOM 3880 mV'),
+            (b'VLOW\x0b' + struct.pack('<H', 0x0CE4), b'VLOW\x0b' + struct.pack('<H', 0x0DAC), 'VLOW 3500 mV'),
+            (b'EMPT\x0b' + struct.pack('<H', 0x0C80), b'EMPT\x0b' + struct.pack('<H', 0x0D48), 'EMPT 3400 mV'),
+            (b'BVLO\x0b' + struct.pack('<H', 0x0BB8), b'BVLO\x0b' + struct.pack('<H', 0x0C1C), 'BVLO 3100 mV'),
+            (b'VDD1\x0b' + struct.pack('<H', 0x10FE), b'VDD1\x0b' + struct.pack('<H', 0x1112), 'VDD1 4370 mV'),
+            (b'BCT1\x12\x16\x0a\x0b' + struct.pack('<H', 0x10FE), b'BCT1\x12\x16\x0a\x0b' + struct.pack('<H', 0x1112), 'PMBT.BCT1[0] 4370 mV'),
+        )
+        for old, new, label in batt_patches:
+            assert bytes(d).count(old) == 1, f'battery {label} count={bytes(d).count(old)}'
+            pos = bytes(d).index(old)
+            d[pos:pos + len(old)] = new
+
+        # 2. Unpark & repurpose I2C8 as i2c16 (QUP2 SE2 @0x888000, GIC SPI 584 -> GSIV 0x268,
+        #    gcc_qupv3_wrap2_s2_clk, gcc_qupv3_wrap_2_m_ahb_clk, ICB QUP_2, TLMM gpio48/49 func 1).
+        b = bytes(d)
+        i2c8_hid_pos = None
+        for hid in (b'QCOMFFFF', b'QCOM2511'):
+            sig = b'I2C8\x08_HID\r' + hid
+            if b.count(sig) == 1:
+                i2c8_hid_pos = b.index(sig) + 10
+                break
+        assert i2c8_hid_pos is not None, 'I2C8 _HID not found'
+        d[i2c8_hid_pos:i2c8_hid_pos + 8] = b'QCOM2511'
+
+        mem_i2c8 = b'\x86\x09\x00\x01' + struct.pack('<II', 0x0089C000, 0x00004000)
+        assert bytes(d).count(mem_i2c8) == 1, 'I2C8 mem'
+        mi = bytes(d).index(mem_i2c8)
+        d[mi + 4:mi + 8] = struct.pack('<I', 0x00888000)
+        ji = bytes(d).find(b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x0280), mi, mi + 64)
+        assert ji > 0, 'I2C8 irq 0x280'
+        d[ji + 5:ji + 9] = struct.pack('<I', 0x0268)
+
+        pat_i2c8 = b'\rDEVICE\x00\r\\_SB.I2C8\x00'
+        assert bytes(d).count(pat_i2c8) == 1, 'PEP0 I2C8 desc'
+        k = bytes(d).index(pat_i2c8) + 9
+        end = bytes(d).find(b'\rDEVICE\x00', k + 10)
+        end = end if end > 0 else k + 1500
+        for old, new in (
+            (b'gcc_qupv3_wrap0_s7_clk', b'gcc_qupv3_wrap2_s2_clk'),
+            (b'gcc_qupv3_wrap_0_m_ahb_clk', b'gcc_qupv3_wrap_2_m_ahb_clk'),
+            (b'ICBID_MASTER_QUP_0', b'ICBID_MASTER_QUP_2'),
+            (b'ICBID_SLAVE_QUP_0', b'ICBID_SLAVE_QUP_2'),
+        ):
+            t, cnt = k, 0
+            while True:
+                c = bytes(d).find(old, t, end)
+                if c < 0:
+                    break
+                d[c:c + len(old)] = new
+                t = c + 1
+                cnt += 1
+            assert cnt == 2, f'I2C8 PEP {old.decode()} cnt={cnt}'
+        t, cnt = k, 0
+        while True:
+            t = bytes(d).find(b'TLMMGPIO\x00', t + 1, end)
+            if t < 0:
+                break
+            m = re.search(rb'\x0a([\x62\x63])', bytes(d[t:t + 16]))
+            assert m, 'I2C8 TLMMGPIO pin'
+            d[t + m.start() + 1] = {0x62: 48, 0x63: 49}[m.group(1)[0]]
+            cnt += 1
+        assert cnt == 4, f'I2C8 TLMMGPIO cnt={cnt}'
+
+        # 3. Append \_SB.CHG0 (ACPI\PIPA2597: bq2597x/sc8551 @i2c16:0x66, 400 kHz, IRQ TLMM gpio68).
+        assert b'PIPA2597' not in bytes(d), 'PIPA2597 already present'
+        chg0_dep = aml_wrap(b'\x12', b'\x02\\._SB_I2C8\\._SB_GIO0')
+        chg0_crs = aml_resource_template(
+            aml_i2c_serial_bus_v2(0x0066, 400000, b'\\_SB.I2C8') +
+            aml_gpio_int_gio0(68)
+        )
+        chg0_body = (
+            b'CHG0'
+            b'\x08_HID\rPIPA2597\x00'
+            b'\x08_UID\x01'
+            b'\x08_DEP' + chg0_dep +
+            b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            b'\x08_CRS' + chg0_crs
+        )
+        append_sb_device(d, aml_wrap(b'\x5b\x82', chg0_body))
+        print('pipa battery: PMBT/BFCC 8840mAh/34300mWh (3.40..4.37V); I2C8 -> i2c16 (0x888000, irq 0x268, wrap2_s2, gpio48/49); added \\_SB.CHG0 (PIPA2597 @0x66, gpio68)')
+
+    if '--pipa-typec' in sys.argv:
+        # 1. Verify & update UCP0 / CON0, PTCC LDO2_A, and URS0 for pipa Type-C / PD / DP Alt-Mode.
+        ucp0_op, ucp0_pkglen_off, _, ucp0_end = find_device_op(bytes(d), b'UCP0')
+        ucp0_slice = bytes(d[ucp0_op:ucp0_end])
+        assert b'UCP0\x08_HID\rQCOM257D\x00' in ucp0_slice, 'UCP0 _HID QCOM257D'
+        assert b'_DEP\x12\x16\x02\\._SB_PEP0\\._SB_PTCC' in ucp0_slice, 'UCP0 _DEP PEP0+PTCC'
+        assert b'CCOT\x02' in ucp0_slice and b'HPDF\x03' in ucp0_slice, 'UCP0 CCOT/HPDF'
+
+        # Verify URS0 matches pipa SM8250 DWC3 (0x0A600000, QCOM2597, IRQs 0xA5/0xA3/0x211/0x20F/0x20E).
+        urs0_op, _, _, urs0_end = find_device_op(bytes(d), b'URS0', suffix=b'\x14\x2cURSI')
+        assert bytes(d).count(b'QCOM2597\x00') >= 1 and bytes(d).count(struct.pack('<II', 0x0A600000, 0x000FFFFF)) == 1, 'URS0 QCOM2597/0xA600000'
+        for irq_val in (0xA5, 0xA3, 0x211, 0x20F, 0x20E):
+            assert bytes(d).find(struct.pack('<I', irq_val), urs0_op, urs0_end) > 0, f'URS0 irq {irq_val:#x}'
+
+        # Align PTCC LDO2_A vote in PEP0 (LPCC + LPCD) to pipa 3.1V (3100000 uV = 0x002F4D60).
+        ptcc_hits = 0
+        t = 0
+        while True:
+            k = bytes(d).find(b'\rDEVICE\x00\r\\_SB.PTCC\x00', t)
+            if k < 0:
+                break
+            pat_v = b'PPP_RESOURCE_ID_LDO2_A\x00\x01\x0c' + struct.pack('<I', 0x002EE000)
+            vpos = bytes(d).find(pat_v, k, k + 200)
+            assert vpos > 0, f'PTCC LDO2_A 3.072V at {k:#x}'
+            d[vpos + len(pat_v) - 4:vpos + len(pat_v)] = struct.pack('<I', 0x002F4D60)
+            ptcc_hits += 1
+            t = k + 1
+        assert ptcc_hits == 2, f'PTCC PEP LDO2_A count={ptcc_hits}'
+
+        # CON0._DSD: update key 0x06 source PDO (5V/3A DRP|USB_COMM|DRD = 0x2601912C),
+        # key 0x07 sink PDOs (5V/3A = 0x2601912C, 5-9V/5A variable = 0x8B4191F4),
+        # key 0x08 DP Alt-Mode SVID 0xFF01 VDO 0x00001C46.
+        b = bytes(d)
+        con0_k = b.find(b'CON0\x08_ADR\x00', ucp0_op, ucp0_end)
+        assert con0_k > 0 and b[con0_k - 4:con0_k - 2] == b'\x5b\x82', 'CON0 DeviceOp'
+        con0_op = con0_k - 4
+        con0_pkglen_off = con0_op + 2
+        con0_plen, _ = aml_dec_pkglen(b, con0_pkglen_off)
+        con0_end = con0_pkglen_off + con0_plen
+
+        dsd_hdr = b.find(b'_DSD\x12', con0_op, con0_end)
+        assert dsd_hdr > 0, 'CON0 _DSD'
+        dsd_pkglen_off = dsd_hdr + 5
+        _, dsd_nb = aml_dec_pkglen(b, dsd_pkglen_off)
+        dsd_inner_op = dsd_pkglen_off + dsd_nb + 1 + 20  # NumElements(1) + ToUUID Buffer(20)
+        assert b[dsd_inner_op] == 0x12, f'CON0 _DSD inner pkg at {dsd_inner_op:#x}: {b[dsd_inner_op:dsd_inner_op+4].hex()}'
+        dsd_inner_pkglen_off = dsd_inner_op + 1
+
+        # Key 0x06 in-place (VarPackage(1) { 0x00019096 } -> { 0x2601912C })
+        src_old = b'\x12\x0c\x02\x0a\x06\x13\x07\x01\x0c' + struct.pack('<I', 0x00019096)
+        src_new = b'\x12\x0c\x02\x0a\x06\x13\x07\x01\x0c' + struct.pack('<I', 0x2601912C)
+        assert b.count(src_old, con0_op, con0_end) == 1, 'CON0 key 0x06 source PDO'
+        si = b.index(src_old, con0_op, con0_end)
+        d[si:si + len(src_old)] = src_new
+
+        # Key 0x08 in-place (SVID 0xFF01, VDO 0x3C86 -> 0x1C46)
+        dp_old = b'\x12\x0d\x02\x0a\x08\x12\x08\x02\x0b\x01\xff\x0b' + struct.pack('<H', 0x3C86)
+        dp_new = b'\x12\x0d\x02\x0a\x08\x12\x08\x02\x0b\x01\xff\x0b' + struct.pack('<H', 0x1C46)
+        assert bytes(d).count(dp_old, con0_op, con0_end) == 1, 'CON0 key 0x08 DP Alt-Mode'
+        di = bytes(d).index(dp_old, con0_op, con0_end)
+        d[di:di + len(dp_old)] = dp_new
+
+        # Key 0x07 splice: 3 sink PDOs -> 2 sink PDOs (0x2601912C 5V/3A, 0x8B4191F4 5-9V/5A)
+        sink_old = (b'\x12\x16\x02\x0a\x07\x12\x11\x03' +
+                    b''.join(b'\x0c' + struct.pack('<I', v) for v in (0x0001912C, 0x0002D0C8, 0x0003C096)))
+        sink_inner = aml_wrap(b'\x12', b'\x02' + b''.join(b'\x0c' + struct.pack('<I', v) for v in (0x2601912C, 0x8B4191F4)))
+        sink_new = aml_wrap(b'\x12', b'\x02\x0a\x07' + sink_inner)
+        assert bytes(d).count(sink_old, con0_op, con0_end) == 1, 'CON0 key 0x07 sink PDOs'
+        ki = bytes(d).index(sink_old, con0_op, con0_end)
+        aml_splice_in_sb(d, [ucp0_pkglen_off, con0_pkglen_off, dsd_pkglen_off, dsd_inner_pkglen_off],
+                         ki, len(sink_old), sink_new)
+
+        # 2. CFSA (FSA04480 on \_SB.I2C5 @ 0x42, 400 kHz, explicit _STA = 0x0F).
+        cfsa_op, cfsa_pkglen_off, _, cfsa_end = find_device_op(bytes(d), b'CFSA')
+        cfsa_m = re.search(rb'\x00\x01\x06\x00(?:.{4})[\x42\x43]\x00\\_SB\.I2C5\x00', bytes(d[cfsa_op:cfsa_end]))
+        assert cfsa_m, 'CFSA I2cSerialBusV2'
+        ci = cfsa_op + cfsa_m.start()
+        d[ci + 4:ci + 8] = struct.pack('<I', 400000)
+        d[ci + 8] = 0x42
+        if b'\x5fSTA' not in bytes(d[cfsa_op:cfsa_end]):
+            sta_aml = b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            aml_splice_in_sb(d, [cfsa_pkglen_off], cfsa_end, 0, sta_aml)
+
+        # 3. Free GSIV 0x269 from UR18 if UR18 still claims 0x269 (e.g. --pipa-bt-own or standalone --pipa-typec).
+        ur18_op, _, _, ur18_end = find_device_op(bytes(d), b'UR18')
+        ur18_irq = b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x0269)
+        if ur18_irq in bytes(d[ur18_op:ur18_end]):
+            assert bytes(d).count(b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x026A)) == 0, '0x26A already used'
+            ui = bytes(d).index(ur18_irq, ur18_op, ur18_end)
+            d[ui + 5:ui + 9] = struct.pack('<I', 0x026A)
+            sta_pat = b'\x14\x09_STA\x00\xa4\x0a\x0b'
+            si = bytes(d).index(sta_pat, ur18_op, ur18_end)
+            d[si + 8] = 0x00
+
+        # 4. Insert \_SB.IC17 (QUP2 SE3 @0x88C000, GSIV 0x269, wrap2_s3, QUP_2, gpio52/53) in PEP0.BSRC
+        #    (copied from I2C8 descriptor layout with COMPONENT0 empty F0 matching QualcommPEP reviewed_ic_f0).
+        b = bytes(d)
+        assert b'\\_SB.IC17\x00' not in b, 'PEP0 \\_SB.IC17 already present'
+        i2c8_bsrc_start = b.index(b'\rDEVICE\x00\r\\_SB.I2C8\x00') - 4
+        i2c8_bsrc_plen, _ = aml_dec_pkglen(b, i2c8_bsrc_start + 1)
+        ic17_bsrc = bytearray(b[i2c8_bsrc_start:i2c8_bsrc_start + 1 + i2c8_bsrc_plen])
+        ic17_bsrc = bytearray(bytes(ic17_bsrc).replace(b'\\_SB.I2C8\x00', b'\\_SB.IC17\x00', 1))
+        assert b'\\_SB.IC17\x00' in ic17_bsrc, 'IC17 path replace'
+        if b'ICBID_MASTER_QUP_0' in ic17_bsrc:
+            repls = (
+                (b'ICBID_MASTER_QUP_0', b'ICBID_MASTER_QUP_2'),
+                (b'ICBID_SLAVE_QUP_0', b'ICBID_SLAVE_QUP_2'),
+                (b'gcc_qupv3_wrap_0_m_ahb_clk', b'gcc_qupv3_wrap_2_m_ahb_clk'),
+                (b'gcc_qupv3_wrap0_s7_clk', b'gcc_qupv3_wrap2_s3_clk'),
+            )
+            pinmap = {0x62: 52, 0x63: 53}
+        else:
+            assert '--pipa-battery' in sys.argv and b'ICBID_MASTER_QUP_2' in ic17_bsrc, 'IC17 template state'
+            repls = ((b'gcc_qupv3_wrap2_s2_clk', b'gcc_qupv3_wrap2_s3_clk'),)
+            pinmap = {48: 52, 49: 53}
+        for old, new in repls:
+            assert len(old) == len(new) and bytes(ic17_bsrc).count(old) == 2, f'IC17 template {old}'
+            ic17_bsrc = bytearray(bytes(ic17_bsrc).replace(old, new))
+        for req in (b'ICBID_MASTER_QUP_2', b'ICBID_SLAVE_QUP_2', b'gcc_qupv3_wrap_2_m_ahb_clk', b'gcc_qupv3_wrap2_s3_clk'):
+            assert bytes(ic17_bsrc).count(req) == 2, f'IC17 final {req}'
+        t = 0
+        pins_upd = 0
+        while True:
+            t = bytes(ic17_bsrc).find(b'TLMMGPIO\x00', t + 1)
+            if t < 0:
+                break
+            m = re.search(rb'\x12\x0a\x06\x0a(.)', bytes(ic17_bsrc[t:t + 16]), re.S)
+            assert m and m.group(1)[0] in pinmap, 'IC17 TLMMGPIO pin'
+            ic17_bsrc[t + m.start() + 4] = pinmap[m.group(1)[0]]
+            pins_upd += 1
+        assert pins_upd == 4, f'IC17 TLMMGPIO cnt={pins_upd}'
+
+        pep_scope_op = bytes(d).index(b'\\._SB_PEP0\x14\x0bBSMD\x00') - 4
+        assert bytes(d)[pep_scope_op] == 0x10, 'PEP0 ScopeOp'
+        pep_pkglen_off = pep_scope_op + 1
+        bsrc_name = bytes(d).index(b'\x08BSRC\x12', pep_scope_op)
+        bsrc_pkglen_off = bsrc_name + 6
+        bsrc_plen, bsrc_nb = aml_dec_pkglen(d, bsrc_pkglen_off)
+        bsrc_cnt_off = bsrc_pkglen_off + bsrc_nb
+        assert d[bsrc_cnt_off] == 0x08, f'BSRC NumElements={d[bsrc_cnt_off]}'
+        d[bsrc_cnt_off] = 0x09
+        bsrc_end = bsrc_pkglen_off + bsrc_plen
+        aml_splice_in_sb(d, [pep_pkglen_off, bsrc_pkglen_off], bsrc_end, 0, bytes(ic17_bsrc))
+
+        # 5. Append \_SB.IC17 (i2c17 QCOM2511) and \_SB.REDR (PIPA5169 PS5169 @0x28, 400 kHz).
+        assert b'IC17\x08_HID' not in bytes(d) and b'PIPA5169' not in bytes(d), 'IC17/PIPA5169 already present'
+        ic17_crs = aml_resource_template(
+            b'\x86\x09\x00\x01' + struct.pack('<II', 0x0088C000, 0x00004000) +
+            b'\x89\x06\x00\x01\x01' + struct.pack('<I', 0x0269)
+        )
+        ic17_body = (
+            b'IC17'
+            b'\x08_HID\rQCOM2511\x00'
+            b'\x06\\._SB_PSUB_SUB'
+            b'\x08_UID\x0a\x11'
+            b'\x08_DEP' + aml_wrap(b'\x12', b'\x01\\._SB_PEP0') +
+            b'\x08_CCA\x00'
+            b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            b'\x08_CRS' + ic17_crs
+        )
+        append_sb_device(d, aml_wrap(b'\x5b\x82', ic17_body))
+
+        redr_crs = aml_resource_template(aml_i2c_serial_bus_v2(0x0028, 400000, b'\\_SB.IC17'))
+        redr_body = (
+            b'REDR'
+            b'\x08_HID\rPIPA5169\x00'
+            b'\x08_UID\x01'
+            b'\x08_DEP' + aml_wrap(b'\x12', b'\x01\\._SB_IC17') +
+            b'\x14\x09_STA\x00\xa4\x0a\x0f'
+            b'\x08_CRS' + redr_crs
+        )
+        append_sb_device(d, aml_wrap(b'\x5b\x82', redr_body))
+        print('pipa typec: CON0 src=5V/3A sink=5V/3A+5-9V/5A DP=0xFF01/0x1C46; PTCC LDO2_A=3.1V; CFSA @I2C5:0x42 400kHz (_STA=0x0F); added \\_SB.IC17 (0x88C000, irq 0x269, wrap2_s3, gpio52/53) + \\_SB.REDR (PIPA5169 @0x28)')
+
     if '--pipa-bklt' in sys.argv:
         # Append Scope(\\_SB){Device(BKLT) _HID PIPA8866, I2C 0x11 @400k on \\_SB.IC10} (KTZ8866 backlight).
         # AML compiled from acpi/pipa_bklt.asl; top-level terms may be appended to a DSDT.
@@ -384,10 +771,13 @@ def main():
         assert b'PIPA8866' not in bytes(d)
         d = bytearray(bytes(d) + bk); d[4:8] = len(d).to_bytes(4, 'little')
         # pipa fsa4480 sits at 0x42 (DTB), Kona MTP CFSA says 0x43
-        fsa = b'\xa0\x86\x01\x00\x43\x00\\_SB.I2C5'
-        assert bytes(d).count(fsa) == 1, 'CFSA i2c'
-        i = bytes(d).index(fsa); d[i + 4] = 0x42
-        print('pipa: added \\_SB.BKLT (KTZ8866 @IC10:0x11); CFSA 0x43 -> 0x42')
+        fsa_100k = b'\xa0\x86\x01\x00\x43\x00\\_SB.I2C5'
+        fsa_400k = b'\x80\x1a\x06\x00\x42\x00\\_SB.I2C5'
+        if bytes(d).count(fsa_100k) == 1:
+            i = bytes(d).index(fsa_100k); d[i + 4] = 0x42
+        else:
+            assert '--pipa-typec' in sys.argv and bytes(d).count(fsa_400k) == 1, 'CFSA i2c'
+        print('pipa: added \\_SB.BKLT (KTZ8866 @IC10:0x11); CFSA 0x42')
     if '--pipa-wpwr' in sys.argv:
         # Append \\_SB.WPWR (PIPA6390): pipapwr drives QCA6390 WLAN_EN (gpio20) / BT_EN (gpio21), uart6 pins.
         # compiled from acpi/pipa_wpwr.asl (adds _CRS Interrupt 0x27F = uart6 for the BT HCI transport)

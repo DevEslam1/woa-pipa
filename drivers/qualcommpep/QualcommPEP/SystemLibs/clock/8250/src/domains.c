@@ -67,6 +67,8 @@ const oem_power_domain_t oem_power_domains[OEM_POWER_DOMAIN_CNT] = {
 static const oem_power_domain_t target_domains[] = {
     /* SM8250 / Kona DSDT names (exact Linux *-sm8250.c gdscr physical addresses). */
     {"ufs_phy_gdsc", OEM_UFS_PHY_DOMAIN_ID, UINT64_C(0x00177004)},
+    {"usb30_prim_gdsc", 0x00020029u, UINT64_C(0x0010F004)},
+    {"gcc_usb30_prim_gdsc", 0x00020029u, UINT64_C(0x0010F004)},
     {"pcie_0_gdsc", 0xC1C9C0D4u, UINT64_C(0x0016B004)},
     {"gcc_pcie_0_gdsc", 0xC1C9C0D4u, UINT64_C(0x0016B004)},
     {"gcc_pcie_0_phy_gdsc", 0x2AE8F85Bu, UINT64_C(0x0016C000)},
