@@ -1,66 +1,66 @@
-# دليل تشغيل واختبار الشحن والبطارية ومنفذ USB Type-C على Xiaomi Pad 6 (`pipa`) — المرحلة 12
+# USB Type-C, Fast Charging & Battery Bring-up Guide on Xiaomi Pad 6 (`pipa`) — Phase 12
 
-يشرح هذا الدليل خطوة بخطوة كيفية تفعيل واختبار **نظام البطارية (`PM8150B`)**، و**مضخة الشحن السريع (`bq2597x` / `sc8551`)**، و**منفذ USB-C (OTG / USB3 / PD / DisplayPort Alt-Mode)** على جهاز **Xiaomi Pad 6 (`pipa` — SM8250-AC)** باستخدام تعريفات Qualcomm Kona BSP والتعريفات المخصصة (`qcpep8250`, `pipausbc`, `pipabatt`) بأمان تام.
+This guide explains how to deploy, configure, and test the **battery subsystem (`PM8150B`)**, **2:1 fast-charge pump (`bq2597x` / `sc8551`)**, and **USB Type-C port (OTG / USB 3.0 / PD / DisplayPort Alt-Mode)** on **Xiaomi Pad 6 (`pipa` — SM8250-AC)** using Qualcomm Kona BSP drivers and custom drivers (`qcpep8250`, `pipausbc`, `pipabatt`).
 
 ---
 
-## 0. خريطة العتاد وبنية التعريفات على `pipa`
+## 0. Hardware Map & Driver Architecture on `pipa`
 
-| المكوّن | الناقل / العنوان الفيزيائي | معرف ACPI (`_HID`) | التعريف المسؤول | الوظيفة |
+| Component | Bus / Physical Base | ACPI `_HID` | Driver | Role |
 |---|---|---|---|---|
-| **وحدة الطاقة والبطارية** | SPMI / PM8150B | `ACPI\QCOM2531` (`PMBT`), `ACPI\QCOM252D` (`PMBM`), `ACPI\QCOM257F` (`BCL1`), `ACPI\QCOM2512` (`ADC1..3`) | `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250` + `qcfgbclext8250`, `qcadc8250` | قراءة نسبة الشحن والجهد والتيار عبر `Win32_Battery` وأيقونة بطارية Windows (`8840 mAh`, `34300 mWh`, `3.40–4.37 V`) |
-| **مضخة الشحن السريع 2:1** | `i2c16` (`QUP2 SE2 @ 0x00888000`) العنوان `0x66`، مقاطعة `GPIO 68` | `ACPI\PIPA2597` (`TI BQ25970` / `Southchip SC8551`) | `pipabatt.sys` (`drivers/pipabatt/`) | مراقبة قياسات الشحن (`VBUS/IBUS/VBAT/IBAT/VOUT/TDIE`) وحماية OVP/OCP؛ **إيقاف الضخ افتراضياً (`EnableFastChargePump=0`)** |
-| **متحكم Type-C في PMIC** | SPMI / PM8150B (`LDO2_A 3.1V`) | `ACPI\QCOM2582` (`PTCC`) | `qcpmictcc8250` | اكتشاف كابل USB-C وتوجيه CC1/CC2 وتبديل الدور الأولي |
-| **مدير منفذ Type-C (UCM-TCPM)** | مرتبط بـ `PTCC` و`CFSA` | `ACPI\QCOM257D` (`UCP0`, `_CID QCOMFFE4`) | `qcusbctcpm8250` | التفاوض عبر USB PD (`Sink 5V/3A, 5-9V/5A`, `Source 5V/3A`) وDisplayPort Alt-Mode (`SVID 0xFF01`, `VDO 0x1C46`) |
-| **مبدّل SBU / الصوت التناظري** | `i2c15` (`QUP2 SE1 @ 0x00884000`) العنوان `0x42` | `ACPI\FSA04480` (`CFSA`) | `pipausbc.sys` (`drivers/pipausbc/`) | توجيه خطوط SBU (`AUX`/`HPD`/Audio) ومراقبة حالة التحويل |
-| **مقوّي الإشارة USB3 / DP-Alt** | `i2c17` (`QUP2 SE3 @ 0x0088C000`) العنوان `0x28` | `ACPI\PIPA5169` (`Parade PS5169`) | `pipausbc.sys` (`drivers/pipausbc/`) | تهيئة مسارات SuperSpeed USB3 وDisplayPort Alt-Mode (عادي / مقلوب / 2-lane / 4-lane) |
-| **متحكم USB 3.0 ثنائي الدور** | `0x0A600000` (DWC3) | `ACPI\QCOM2597` / `QCOM2598` (`URS0`, `_CID QCOMFFE1`) | `urssynopsys.inf` + `qcursext.inf` + `QcXhciFilter8250` + `qcusbfn8250` + `QcUsbFnSsFilter8250` | تبديل USB Host (OTG) وUSB Device (MTP/ADB/Serial) |
-| **إدارة الساعات والقنوات** | `PEP0` | `ACPI\QCOM2519` | `qcpep8250` (`qcpep.sys`) | تفعيل ساعات `QUP2 SE1..3` و`usb30_prim_gdsc` والتصويت لجهد `PPP_RESOURCE_ID_LDO2_A` (`3.1 V`) عبر `UsbTypecKeepOn=1` |
+| **PMIC Battery & Fuel Gauge** | SPMI / PM8150B | `ACPI\QCOM2531` (`PMBT`), `ACPI\QCOM252D` (`PMBM`), `ACPI\QCOM257F` (`BCL1`), `ACPI\QCOM2512` (`ADC1..3`) | `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250` + `qcfgbclext8250`, `qcadc8250` | Reports charge %, voltage, current, and temperature via `Win32_Battery` and Windows taskbar (`8840 mAh`, `34300 mWh`, `3.40–4.37 V`) |
+| **2:1 Fast-Charge Pump** | `i2c16` (`QUP2 SE2 @ 0x00888000`) addr `0x66`, IRQ `GPIO 68` | `ACPI\PIPA2597` (`TI BQ25970` / `Southchip SC8551`) | `pipabatt.sys` (`drivers/pipabatt/`) | Telemetry monitor (`VBUS/IBUS/VBAT/IBAT/VOUT/TDIE`) + OVP/OCP protection; **charge pump disabled by default (`EnableFastChargePump=0`)** |
+| **PMIC Type-C Controller** | SPMI / PM8150B (`LDO2_A 3.1V`) | `ACPI\QCOM2582` (`PTCC`) | `qcpmictcc8250` | Detects USB-C attach/detach, CC1/CC2 orientation, and initial role swap |
+| **USB Type-C Port Manager (UCM-TCPM)** | Bound to `PTCC` & `CFSA` | `ACPI\QCOM257D` (`UCP0`, `_CID QCOMFFE4`) | `qcusbctcpm8250` | Negotiates USB PD (`Sink 5V/3A, 5-9V/5A`, `Source 5V/3A`) and DisplayPort Alt-Mode (`SVID 0xFF01`, `VDO 0x1C46`) |
+| **SBU / Analog Audio Switch** | `i2c15` (`QUP2 SE1 @ 0x00884000`) addr `0x42` | `ACPI\FSA04480` (`CFSA`) | `pipausbc.sys` (`drivers/pipausbc/`) | Routes SBU lines (`AUX`/`HPD`/Audio) and tracks switch state |
+| **USB3 / DP-Alt Redriver** | `i2c17` (`QUP2 SE3 @ 0x0088C000`) addr `0x28` | `ACPI\PIPA5169` (`Parade PS5169`) | `pipausbc.sys` (`drivers/pipausbc/`) | Configures SuperSpeed USB3 & DisplayPort Alt-Mode lanes (normal / flipped / 2-lane / 4-lane) |
+| **Dual-Role USB 3.0 Controller** | `0x0A600000` (DWC3) | `ACPI\QCOM2597` / `QCOM2598` (`URS0`, `_CID QCOMFFE1`) | `urssynopsys.inf` + `qcursext.inf` + `QcXhciFilter8250` + `qcusbfn8250` + `QcUsbFnSsFilter8250` | Switches USB Host (OTG) and USB Device (MTP/ADB/Serial) roles |
+| **Clocks & Power Rails** | `PEP0` | `ACPI\QCOM2519` | `qcpep8250` (`qcpep.sys`) | Keeps `QUP2 SE1..3` & `usb30_prim_gdsc` alive and actively votes `PPP_RESOURCE_ID_LDO2_A` (`3.1 V`) when `UsbTypecKeepOn=1` |
 
 ---
 
-## 1. قواعد الأمان الإلزامية قبل البدء
+## 1. Mandatory Safety Rules Before Starting
 
-1. **اختبر صورة UEFI دائماً عبر `fastboot boot`** (لا تقم بالوميض الدائم `fastboot flash` قبل التحقق الكامل):
+1. **Always test UEFI images via `fastboot boot` first** (do not `fastboot flash` before full validation):
    ```bat
    fastboot boot Mu-pipa-qpep8250.img
    ```
-   تأكد أن صورة UEFI مبنية بخيارات:
-   `--pipa-qup --pipa-i2c15 --pipa-battery --pipa-typec` (والتي تتضمنها `.github/workflows/build-uefi.yml`).
-   > **تنبيه مهم:** تعريف `Drivers\SOC\I2C\qci2c8250.inf` يتطلب وجود هذه التعديلات في DSDT حتى لا يحاول فحص نواقل MTP غير المستخدمة ويسبب تجمد المعالج (`0x101`).
-2. **أمان مضخة الشحن السريع (`bq2597x` / `sc8551`)**:
-   - تعريف `pipabatt.sys` يبدأ **افتراضياً بوضع القراءة والمراقبة فقط (`EnableFastChargePump = 0`)**.
-   - تبقى حدود الحماية مضبوطة تماماً حسب ملف الجهاز (`sm8250-xiaomi-pipa-pipamainline.dts`):
+   Ensure the UEFI image includes:
+   `--pipa-qup --pipa-i2c15 --pipa-battery --pipa-typec` (all enabled in `.github/workflows/build-uefi.yml`).
+   > **Important:** `Drivers\SOC\I2C\qci2c8250.inf` requires those DSDT patches so it does not probe unused MTP buses and cause an SError/CPU hang (`0x101`).
+2. **Charge Pump Safety (`bq2597x` / `sc8551`)**:
+   - `pipabatt.sys` starts **by default in read/monitor-only mode (`EnableFastChargePump = 0`)**.
+   - Hardware protection thresholds remain locked to `sm8250-xiaomi-pipa-pipamainline.dts`:
      * `BAT OVP = 4550 mV` (`Alarm = 4525 mV`)
      * `BUS OVP = 12000 mV` (`Alarm = 11000 mV`)
      * `BUS OCP = 3800 mA` (`Alarm = 3500 mA`)
-     * `Die Thermal = 145 °C` و`AC OVP = 14 V`
-   - **لا تفعّل `EnableFastChargePump = 1`** إلا بعد التأكد من استقرار قراءات `PM8150B` (`Win32_Battery`) و`pipabatt` (`BattVbusMv`, `BattVbatMv`, `BattDieTempCx10`, `ChgFaultFlags = 0`) تحت الشحن العادي عبر `PM8150B`.
-3. **تحذير بخصوص `qcusbcucsi8250.inf` (`UCSI`)**:
-   - **لا تقم بتثبيت** `Drivers\USB\UCSI\qcusbcucsi8250.inf` عشوائياً! هذا التعريف يطابق `ACPI\QCOM25A9` (`HID_UCS0`) غير النشط في DSDT جهاز `pipa`. يستخدم `pipa` منظومة `PTCC` (`QCOM2582`) + `qcusbctcpm8250.inf` (`QCOM257D`).
-4. **احفظ نسخة السجل واسترجع عند الحاجة**:
-   - سكربت `phase12_typec_battery.ps1` (ما لم تمرر `-SkipSnapshot`) يأخذ نسخة كاملة من `Windows\System32\config` قبل التعديل ويحفظ مسارها في `LAST_CONFIG_SNAPSHOT.txt`. للاسترجاع: `scripts\windows\RUN_PHASE5_UNDO2.bat`.
+     * `Die Thermal = 145 C`, `AC OVP = 14 V`
+   - **Do not enable `EnableFastChargePump = 1`** until normal `PM8150B` (`Win32_Battery`) charging and `pipabatt` telemetry (`BattVbusMv`, `BattVbatMv`, `BattDieTempCx10`, `ChgFaultFlags = 0`) are verified stable.
+3. **Warning regarding `qcusbcucsi8250.inf` (`UCSI`)**:
+   - **Never install** `Drivers\USB\UCSI\qcusbcucsi8250.inf`! It binds to `ACPI\QCOM25A9` (`HID_UCS0`), which is disabled on `pipa`. Instead, `pipa` uses `PTCC` (`QCOM2582`) + `qcusbctcpm8250.inf` (`QCOM257D`).
+4. **Snapshot & Rollback**:
+   - `phase12_typec_battery.ps1` (unless `-SkipSnapshot` is passed) backs up the entire `Windows\System32\config` hive directory and writes its path to `LAST_CONFIG_SNAPSHOT.txt`. To restore: `scripts\windows\RUN_PHASE5_UNDO2.bat`.
 
 ---
 
-## 2. تجهيز الحزم المطلوبة من CI وKona BSP
+## 2. Required Packages from CI & Kona BSP
 
-1. حمّل أحدث مخرجات بناء التعريفات (`pipa-drivers-arm64`) من سير العمل `.github/workflows/qcpep8250-arm64.yml` (يجب أن يحتوي على الحزم السبع الموقّعة اختبارياً، ومنها `qcpep8250/`, `pipausbc/`, `pipabatt/`, وشهادة `pipa_test_cert.cer`).
-2. حمّل أحدث صورة UEFI (`pipa-uefi-images`) من `.github/workflows/build-uefi.yml` المبنية مع `--pipa-battery --pipa-typec`.
-3. تأكد من وجود مجلد `kona_bsp\` بجانب `woa-pipa\` (أو مرّر مساره عبر `-KonaBspDir` / `--kona-drivers`).
+1. Download the latest `pipa-drivers-arm64` artifact from `.github/workflows/qcpep8250-arm64.yml` (contains all 7 test-signed ARM64 drivers including `qcpep8250/`, `pipausbc/`, `pipabatt/`, and `pipa_test_cert.cer`).
+2. Download the latest `pipa-uefi-images` artifact from `.github/workflows/build-uefi.yml` (built with `--pipa-battery --pipa-typec`).
+3. Ensure `kona_bsp\` is located next to `woa-pipa\` (or pass its path via `-KonaBspDir` / `--kona-drivers`).
 
 ---
 
-## 3. النشر من Windows (`phase12_typec_battery.ps1`)
+## 3. Deployment from Windows (`phase12_typec_battery.ps1`)
 
-أدخل التابلت في وضع **UEFI Mass Storage** (اضغط مطولاً على **Vol Down** عند شاشة Silicium أو أقلع `Mu-pipa-automsc.img`، وارفض أي طلب لتهيئة القرص).
+Boot the tablet into **UEFI Mass Storage** mode (hold **Vol Down** at the Silicium screen or boot `Mu-pipa-automsc.img`, and cancel any Windows format/initialize prompt).
 
-### 3.1 التثبيت الكامل الموصى به (`StageAll`)
-شغّل كمسؤول من مجلد `scripts\windows\`:
+### 3.1 Recommended Full Staging (`StageAll`)
+Run as Administrator from `scripts\windows\`:
 ```bat
 RUN_PHASE12_TYPEC_BATTERY.bat
 ```
-أو مع تحديد المسارات صراحةً:
+Or invoke explicitly with paths:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\phase12_typec_battery.ps1 `
   -Mode StageAll `
@@ -69,38 +69,38 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\phase12_
   -KonaBspDir C:\woa\kona_bsp `
   -DriverDir C:\woa\artifacts\pipa-drivers-arm64
 ```
-ما الذي ينفذه `-Mode StageAll`؟
-1. يكتشف قرص UFS 4K للتابلت ديناميكياً عبر `pipa_disk_lib.ps1` (يدعم **128 / 256 / 512 GB** دون أرقام أقسام ثابتة).
-2. يأخذ نسخة احتياطية كاملة من `Windows\System32\config`.
-3. يحقن الـ 13 تعريفاً من `scripts\windows\batch_typec_battery.txt` (`qci2c8250`, `qcadc8250`, `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250`, `qcfgbclext8250`, `qcpmictcc8250`, `qcusbctcpm8250`, `qcursext`, `QcXhciFilter8250`, `qcusbfn8250`, `QcUsbFnSsFilter8250`, `QcUSBAudio8250`).
-4. يستورد `pipa_test_cert.cer` إلى مخازن السجل غير المتصل `ROOT` و`AuthRoot` و`TrustedPublisher` ويحقن `qcpep8250.inf` و`pipausbc.inf` و`pipabatt.inf`.
-5. يضبط `UsbTypecKeepOn=1` (تحت `qcpep` و`qcpep_8480`)، و`EnableFastChargePump=0` (تحت `pipabatt` ومفتاح الجهاز `ACPI\PIPA2597` إن وُجد)، و`OsDefaultRoleSwitchMode=1`، و`CrashControl`.
-6. **ينظّف ارتباط `genpass.inf` / NULL driver** عن `ACPI\QCOM257D` (`UCP0`) و`ACPI\QCOM250D` (`TLMM`) ويضع `ConfigFlags=0x20` لإعادة ربطهما بـ `qcusbctcpm8250.inf` و`qcgpio8250.inf`.
-7. يثبّت أداة الفحص `C:\woa_pipa_check\dump_typec_battery.cmd` ويضيفها للتشغيل التلقائي عند تسجيل الدخول.
+What `-Mode StageAll` performs:
+1. Dynamically locates the tablet 4K-sector UFS disk via `pipa_disk_lib.ps1` (supports **128 / 256 / 512 GB** without hardcoded partition numbers).
+2. Takes a full backup of `Windows\System32\config`.
+3. Injects the 13 drivers listed in `scripts\windows\batch_typec_battery.txt` (`qci2c8250`, `qcadc8250`, `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250`, `qcfgbclext8250`, `qcpmictcc8250`, `qcusbctcpm8250`, `qcursext`, `QcXhciFilter8250`, `qcusbfn8250`, `QcUsbFnSsFilter8250`, `QcUSBAudio8250`).
+4. Imports `pipa_test_cert.cer` into offline `ROOT`, `AuthRoot`, and `TrustedPublisher` certificate stores, and injects `qcpep8250.inf`, `pipausbc.inf`, and `pipabatt.inf`.
+5. Configures `UsbTypecKeepOn=1` (under `qcpep` & `qcpep_8480`), `EnableFastChargePump=0` (under `pipabatt` and any enumerated `ACPI\PIPA2597` instance), `OsDefaultRoleSwitchMode=1`, and `CrashControl`.
+6. **Clears `genpass.inf` / NULL-driver misbinding** on `ACPI\QCOM257D` (`UCP0`) and `ACPI\QCOM250D` (`TLMM`) and sets `ConfigFlags=0x20` so they rebind cleanly to `qcusbctcpm8250.inf` and `qcgpio8250.inf`.
+7. Installs `C:\woa_pipa_check\dump_typec_battery.cmd` and registers it in `Run`.
 
-### 3.2 الأوضاع الأخرى المتوفرة (`-Mode`)
-- **`DepsOnly`**: يحقن تعريفات `batch_typec_battery.txt` فقط + تنظيف `genpass`.
-- **`CustomOnly`**: يستورد الشهادة ويحقن `qcpep8250` + `pipausbc` + `pipabatt` فقط.
-- **`CleanupGenpass`**: يفحص `Enum\ACPI\QCOM257D` و`Enum\ACPI\QCOM250D` دون حقن تعريفات جديدة ويزيل ارتباط `genpass.inf` / NULL مع وضع `ConfigFlags=0x20`.
-- **`Dump`**: يحدّث `C:\woa_pipa_check\dump_typec_battery.cmd`، ويقرأ قيم Telemetry من سجل `pipausbc` و`pipabatt`، وينسخ تقارير `C:\woa_pipa_check\*` إلى مجلد السجلات على PC.
+### 3.2 Other `-Mode` Options
+- **`DepsOnly`**: Injects only `batch_typec_battery.txt` Kona drivers + `genpass` cleanup.
+- **`CustomOnly`**: Imports cert and injects only `qcpep8250` + `pipausbc` + `pipabatt`.
+- **`CleanupGenpass`**: Inspects `Enum\ACPI\QCOM257D` and `Enum\ACPI\QCOM250D` without injecting new drivers, removing `genpass.inf` / NULL bindings and setting `ConfigFlags=0x20`.
+- **`Dump`**: Updates `C:\woa_pipa_check\dump_typec_battery.cmd`, reads offline `pipausbc` / `pipabatt` telemetry values from the SYSTEM hive, and copies `C:\woa_pipa_check\*` logs back to the PC.
 
-خيارات إضافية: `-SkipSnapshot` لتخطي أخذ نسخة `System32\config`، `-AutoReboot` لتفعيل إعادة التشغيل التلقائي في `CrashControl` (الافتراضي `0` لإبقاء شاشة الخطأ ظاهرة).
+Additional flags: `-SkipSnapshot` skips backing up `System32\config`, `-AutoReboot` sets `CrashControl\AutoReboot=1` (default `0` preserves BSOD info on screen).
 
 ---
 
-## 4. التجهيز من Linux (`stage_drivers_offline.py --typec-battery`)
+## 4. Deployment from Linux (`stage_drivers_offline.py --typec-battery`)
 
-إذا كنت تجهّز قسم Windows مثبّتاً على Linux (مثلاً `/mnt/pipa_win`):
+When staging onto a mounted Windows partition on Linux (e.g., `/mnt/pipa_win`):
 
 ```bash
-# معاينة بدون كتابة (--dry-run افتراضي)
+# Dry-run preview (default)
 python3 -B scripts/linux/stage_drivers_offline.py \
   --win-root /mnt/pipa_win \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
   --kona-drivers /path/to/kona_bsp/Drivers \
   --typec-battery
 
-# تنفيذ فعلي + دمج السجل غير المتصل (إن توفّر hivexregedit)
+# Apply staging + offline registry merge (if hivexregedit is installed)
 sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --win-root /mnt/pipa_win \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
@@ -109,48 +109,48 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --apply-offline-reg \
   --apply
 ```
-> استخدم `--all` لتجهيز كامل المنظومة (Base + Type-C/Battery + GPU `staged_drivers` إذا مررت `--staged-dir`)، و`--cleanup-genpass` لفرض دمج `pipa_typec_genpass_cleanup.reg` عبر `hivexregedit`.
+> Use `--all` to stage the entire stack (Base + Type-C/Battery + GPU `staged_drivers` when `--staged-dir` is given + Wi-Fi), and `--cleanup-genpass` to force merging `pipa_typec_genpass_cleanup.reg` with `hivexregedit`.
 
 ---
 
-## 5. تشخيص الأعطال الشائعة (`QCOM257D` Code 10 و`genpass.inf`)
+## 5. Common Troubleshooting (`QCOM257D` Code 10 & `genpass.inf`)
 
-### 5.1 مشكلة ربط `genpass.inf` على `ACPI\QCOM257D` (`UCP0`) و`ACPI\QCOM250D` (`TLMM`)
-- **السبب:** عند الإقلاع الأول قبل وجود تعريفات Qualcomm في مخزن النظام، يطابق Windows معرف التوافق العام `_CID = QCOMFFE4` (على `UCP0`) أو `QCOMFFE3` (على `TLMM`) مع تعريف Microsoft العام `genpass.inf` (أو يثبت NULL driver مع `ConfigFlags=0`). بعد حقن `qcusbctcpm8250.inf` / `qcgpio8250.inf` لاحقاً، يبقى الجهاز متوقفاً على `genpass.inf` أو `Disconnected` ولا يُعاد ربطه تلقائياً.
-- **الحل:** نفّذ وضع التنظيف:
+### 5.1 `genpass.inf` Misbinding on `ACPI\QCOM257D` (`UCP0`) and `ACPI\QCOM250D` (`TLMM`)
+- **Cause:** On first boot before Qualcomm drivers exist in DriverStore, Windows matches generic compatible ID `_CID = QCOMFFE4` (`UCP0`) or `QCOMFFE3` (`TLMM`) to Microsoft's inbox `genpass.inf` (or attaches a NULL driver with `ConfigFlags=0`). Simply running `DISM /Add-Driver` later leaves those devices stuck until cleared.
+- **Fix:** Run cleanup mode:
   ```bat
   scripts\windows\RUN_PHASE12_TYPEC_BATTERY.bat -Mode CleanupGenpass
   ```
-  أو افحص على التابلت عبر `C:\woa_pipa_check\reg_typec_enum.txt` وتأكد أن `Service` أصبح `qcusbctcpm` (لـ `QCOM257D`) و`qcgpio` (لـ `QCOM250D`).
+  Then verify in `C:\woa_pipa_check\reg_typec_enum.txt` that `Service` is `qcusbctcpm` (for `QCOM257D`) and `qcgpio` (for `QCOM250D`).
 
-### 5.2 خطأ `Code 10 / 0xC000009E` على `ACPI\QCOM257D` (`UCP0`)
-- **الأعراض:** `qcusbctcpm8250.sys` مثبّت لكنه يفشل بالبدء برمز `10 (CM_PROB_FAILED_START)` وحالة `0xC000009E` (`STATUS_INSUFFICIENT_RESOURCES`).
-- **نقاط التحقق:**
-  1. تأكد أن `qcpep8250` محمّل ومفعّل عليه `UsbTypecKeepOn = 1` (للتصويت لجهد `PPP_RESOURCE_ID_LDO2_A = 3.1V` وحماية `usb30_prim_gdsc` وساعات `QUP2`).
-  2. تأكد أن `ACPI\QCOM2582` (`PTCC` / `qcpmictcc8250`) و`ACPI\FSA04480` (`CFSA` على `i2c15:0x42` / `pipausbc`) قد بدأا بنجاح دون أخطاء.
-  3. راقب التحميل عبر WinDbg باستخدام `debug\windbg\pipa_typec_battery_watch.txt`:
+### 5.2 `Code 10 / 0xC000009E` on `ACPI\QCOM257D` (`UCP0`)
+- **Symptoms:** `qcusbctcpm8250.sys` loads but fails start with `Code 10 (CM_PROB_FAILED_START)` / `0xC000009E` (`STATUS_INSUFFICIENT_RESOURCES`).
+- **Checklist:**
+  1. Verify `qcpep8250` is running with `UsbTypecKeepOn = 1` (voting `PPP_RESOURCE_ID_LDO2_A = 3.1V` and keeping `usb30_prim_gdsc` + `QUP2` clocks active).
+  2. Verify `ACPI\QCOM2582` (`PTCC` / `qcpmictcc8250`) and `ACPI\FSA04480` (`CFSA` at `i2c15:0x42` / `pipausbc`) started cleanly.
+  3. Trace with WinDbg using `debug\windbg\pipa_typec_battery_watch.txt`:
      ```text
      $$< C:\path\to\woa-pipa\debug\windbg\pipa_typec_battery_watch.txt
      ```
-     وفحص حالة `devnode` والساعات:
+     and inspect devnode / clock registers:
      ```text
      !devnode 0 1 ACPI\QCOM257D
      !dd [uc] 0x0010F000 L20
      !dd [uc] 0x00152010 L4
      ```
-  4. **ملاحظة KDNET-over-USB:** عند تفعيل `RUN_PHASE9_KD_ON.bat`، سيظهر `URS0` بحالة `CM_PROB_USED_BY_DEBUGGER` وهذا طبيعي لأن مصحح النواة يحجز متحكم USB. لاختبار تبديل الدور OTG Host / USB Device أو شاشات DP Alt-Mode، أوقف KDNET عبر `RUN_PHASE9_KD_OFF.bat` وأعد الإقلاع.
+  4. **KDNET-over-USB Note:** When `RUN_PHASE9_KD_ON.bat` is active, `URS0` normally shows `CM_PROB_USED_BY_DEBUGGER` because the kernel debugger owns the USB controller. Disable KDNET via `RUN_PHASE9_KD_OFF.bat` before testing OTG Host / USB Device role switching or DP Alt-Mode monitors.
 
 ---
 
-## 6. قائمة التحقق بعد الإقلاع (على التابلت)
+## 6. Post-Boot Verification Checklist (On Tablet)
 
-شغّل `C:\woa_pipa_check\dump_typec_battery.cmd` كمسؤول (أو التقط مخرجات التشغيل التلقائي):
-1. **البطارية (`win32_battery.txt` و`pnp_battery.txt`)**:
-   - ظهور نسبة البطارية وحالة الشحن/التفريغ في شريط مهام Windows وفي `Win32_Battery`.
-   - `QCOM2531` (`qcbattmngr`), `QCOM252D` (`qcbattminiclass`), `QCOM257F` (`qcfgbcl`), `QCOM2512` (`qcADC`) بحالة `Started`.
-2. **مضخة الشحن (`reg_pipabatt.txt`)**:
-   - تعرّف `pipabatt` على شريحة `BQ25970` (`0x08`) أو `SC8551` (`0x02`/`0x01`) على `i2c16:0x66`، وظهور قياسات `BattVbusMv` و`BattVbatMv` و`BattDieTempCx10` مع `ChgPumpEnabled = 0` و`ChgFaultFlags = 0`.
-3. **منفذ Type-C وOTG وDP Alt-Mode (`reg_pipausbc.txt` و`pnp_usbdevice.txt`)**:
-   - تعرّف `pipausbc` على `FSA04480` (`i2c15:0x42`) و`PIPA5169` (`i2c17:0x28`) دون أخطاء.
-   - `QCOM2582` (`qcpmictcc`) و`QCOM257D` (`qcusbctcpm`) و`QCOM2597` (`URS0` + `qcursext`) بحالة `Started`.
-   - اختبار: وصل فلاشة USB-C (OTG Host)، وصل الكابل بحاسوب (USB Device)، واختبر شاشة خارجية USB-C -> HDMI/DP (DisplayPort Alt-Mode عبر `PS5169` + `FSA4480` + `UCP0`).
+Run `C:\woa_pipa_check\dump_typec_battery.cmd` as Administrator (or inspect auto-run output):
+1. **Battery (`win32_battery.txt` & `pnp_battery.txt`)**:
+   - Taskbar battery icon and `Win32_Battery` show live percentage and charge/discharge state.
+   - `QCOM2531` (`qcbattmngr`), `QCOM252D` (`qcbattminiclass`), `QCOM257F` (`qcfgbcl`), `QCOM2512` (`qcADC`) report `Started`.
+2. **Charge Pump Monitor (`reg_pipabatt.txt`)**:
+   - `pipabatt` detects `BQ25970` (`0x08`) or `SC8551` (`0x02`/`0x01`) at `i2c16:0x66`, reporting `BattVbusMv`, `BattVbatMv`, `BattDieTempCx10` with `ChgPumpEnabled = 0` and `ChgFaultFlags = 0`.
+3. **Type-C, OTG & DP Alt-Mode (`reg_pipausbc.txt` & `pnp_usbdevice.txt`)**:
+   - `pipausbc` detects `FSA04480` (`i2c15:0x42`) and `PIPA5169` (`i2c17:0x28`) cleanly.
+   - `QCOM2582` (`qcpmictcc`), `QCOM257D` (`qcusbctcpm`), `QCOM2597` (`URS0` + `qcursext`) report `Started`.
+   - Functional test: plug in a USB-C flash drive (OTG Host), connect cable to a PC (USB Device), and attach an external USB-C -> HDMI/DP display (DisplayPort Alt-Mode via `PS5169` + `FSA4480` + `UCP0`).

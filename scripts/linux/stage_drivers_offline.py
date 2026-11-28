@@ -94,6 +94,61 @@ def resolve_kona_paths(
     return drv, root
 
 
+def inspect_wifi_driver_dir(wifi_dir: Path) -> Tuple[bool, List[str]]:
+    """Validate a candidate QCA6390 (PCI\\VEN_17CB&DEV_1101) ARM64 driver directory."""
+    warnings: List[str] = []
+    infs: List[Path] = []
+    for root, _, files in os.walk(wifi_dir):
+        for fname in sorted(files):
+            if fname.lower().endswith(".inf"):
+                infs.append(Path(root) / fname)
+
+    if not infs:
+        warnings.append(f"Wi-Fi driver directory has no .inf files: {wifi_dir}")
+        return False, warnings
+
+    has_17cb_1101 = False
+    has_17cb = False
+    has_arm64 = False
+    has_amd64 = False
+
+    for inf_path in infs:
+        if "qcwlan8250" in inf_path.name.lower():
+            warnings.append(f"Skipping unsafe Wi-Fi driver ({inf_path}): qcwlan8250 is SNOC WCN399x, not pipa QCA6390")
+            return False, warnings
+        raw = inf_path.read_bytes()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:128]:
+            text = raw.decode("utf-16", errors="ignore")
+        else:
+            text = raw.decode("utf-8", errors="ignore")
+        upper = text.upper()
+        if "QCWLAN8250" in upper:
+            warnings.append(f"Skipping unsafe Wi-Fi driver ({inf_path}): references qcwlan8250 (SNOC WCN399x)")
+            return False, warnings
+        if "VEN_17CB&DEV_1101" in upper:
+            has_17cb_1101 = True
+        if "VEN_17CB" in upper:
+            has_17cb = True
+        if "NTARM64" in upper:
+            has_arm64 = True
+        if "NTAMD64" in upper:
+            has_amd64 = True
+
+    if not has_arm64:
+        if has_amd64:
+            warnings.append(f"Refusing AMD64-only Wi-Fi driver package ({wifi_dir}): no NTARM64 section in .inf")
+            return False, warnings
+        warnings.append(f"Wi-Fi INF(s) under {wifi_dir} do not explicitly declare NTARM64; verify ARM64 architecture")
+
+    if not has_17cb_1101:
+        if has_17cb:
+            warnings.append(f"Wi-Fi INF(s) under {wifi_dir} reference VEN_17CB without DEV_1101 (QCA6390); verify HWID match")
+        else:
+            warnings.append(f"Wi-Fi INF(s) under {wifi_dir} do not mention VEN_17CB; verify this package targets QCA6390")
+
+    return True, warnings
+
+
 def discover_driver_sources(
     artifacts_dir: Optional[Path],
     staged_dir: Optional[Path],
@@ -103,6 +158,8 @@ def discover_driver_sources(
     gpu_stage: str,
     kona_root: Optional[Path] = None,
     typec_battery: bool = False,
+    wifi: bool = False,
+    wifi_driver_dir: Optional[Path] = None,
 ) -> Tuple[List[Tuple[str, Path]], List[str]]:
     """Collect (target_rel_subdir, source_dir) pairs and warnings."""
     packages: List[Tuple[str, Path]] = []
@@ -186,6 +243,32 @@ def discover_driver_sources(
                 packages.append(("30_qcdx8250_pipa", qcdx))
             else:
                 warnings.append(f"staged qcdx8250_pipa not found under {staged_dir}")
+
+    # 3b. QCA6390 ARM64 Wi-Fi driver (explicit --wifi-driver-dir or auto-discovered under staged_dir)
+    if wifi or wifi_driver_dir:
+        wifi_cand: Optional[Path] = None
+        if wifi_driver_dir:
+            if wifi_driver_dir.is_dir() and contains_inf(wifi_driver_dir):
+                wifi_cand = wifi_driver_dir
+            else:
+                warnings.append(f"--wifi-driver-dir missing or has no .inf files: {wifi_driver_dir}")
+        elif staged_dir:
+            for sub in ("qca6390_wifi_arm64", "qca639x_arm64", "wifi_qca6390"):
+                cand = staged_dir / sub
+                if cand.is_dir() and contains_inf(cand):
+                    wifi_cand = cand
+                    break
+
+        if wifi_cand is not None:
+            wifi_ok, wifi_warns = inspect_wifi_driver_dir(wifi_cand)
+            warnings.extend(wifi_warns)
+            if wifi_ok:
+                packages.append(("35_wifi_qca6390", wifi_cand))
+        else:
+            warnings.append(
+                "No QCA6390 ARM64 Wi-Fi driver found (place WHQL-signed PCI\\VEN_17CB&DEV_1101 ARM64 package under "
+                "staged_drivers/qca6390_wifi_arm64 or pass --wifi-driver-dir)"
+            )
 
     # 4. User-supplied extra driver directories (e.g., QCA639x Wi-Fi ARM64)
     for idx, extra in enumerate(extra_dirs, start=1):
@@ -304,6 +387,9 @@ def build_unattend_xml(
     typec_battery: bool = False,
     usb_typec_keep_on: int = 1,
     enable_fast_charge_pump: int = 0,
+    wifi: bool = False,
+    pcie_keep_on: int = 1,
+    wcn_vote_ldo16a: int = 1,
 ) -> str:
     """Build unattend.xml containing offlineServicing DriverPaths + specialize + oobeSystem."""
     if base_unattend.is_file():
@@ -416,6 +502,15 @@ def build_unattend_xml(
                 rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipabatt\Parameters /v EnableFastChargePump /t REG_DWORD /d {enable_fast_charge_pump} /f",
             ]
         )
+    if wifi:
+        extra_sync_cmds.extend(
+            [
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v PcieKeepOn /t REG_DWORD /d {pcie_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v WcnVoteLdo16a /t REG_DWORD /d {wcn_vote_ldo16a} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v PcieKeepOn /t REG_DWORD /d {pcie_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v WcnVoteLdo16a /t REG_DWORD /d {wcn_vote_ldo16a} /f",
+            ]
+        )
 
     for cmd in extra_sync_cmds:
         if cmd in existing_cmds:
@@ -469,6 +564,9 @@ def build_offline_reg_files(
     typec_battery: bool = False,
     usb_typec_keep_on: int = 1,
     enable_fast_charge_pump: int = 0,
+    wifi: bool = False,
+    pcie_keep_on: int = 1,
+    wcn_vote_ldo16a: int = 1,
 ) -> Tuple[str, str]:
     """Generate Windows Registry .reg content for SYSTEM and SOFTWARE hives."""
     sys_lines = [
@@ -490,6 +588,9 @@ def build_offline_reg_files(
     ]
     if typec_battery:
         sys_lines.append(f'"UsbTypecKeepOn"=dword:{usb_typec_keep_on:08x}')
+    if wifi:
+        sys_lines.append(f'"PcieKeepOn"=dword:{pcie_keep_on:08x}')
+        sys_lines.append(f'"WcnVoteLdo16a"=dword:{wcn_vote_ldo16a:08x}')
     sys_lines.extend(
         [
             "",
@@ -498,9 +599,13 @@ def build_offline_reg_files(
         ]
     )
     if typec_battery:
+        sys_lines.append(f'"UsbTypecKeepOn"=dword:{usb_typec_keep_on:08x}')
+    if wifi:
+        sys_lines.append(f'"PcieKeepOn"=dword:{pcie_keep_on:08x}')
+        sys_lines.append(f'"WcnVoteLdo16a"=dword:{wcn_vote_ldo16a:08x}')
+    if typec_battery:
         sys_lines.extend(
             [
-                f'"UsbTypecKeepOn"=dword:{usb_typec_keep_on:08x}',
                 "",
                 "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipabatt\\Parameters]",
                 f'"EnableFastChargePump"=dword:{enable_fast_charge_pump:08x}',
@@ -521,6 +626,8 @@ def build_offline_reg_files(
         sw_lines.append('"PipaGpuLogs"="cmd /c C:\\\\pipa-logs\\\\dump_gpu.cmd"')
     if typec_battery:
         sw_lines.append('"PipaTypecBattLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_typec_battery.cmd"')
+    if wifi:
+        sw_lines.append('"PipaWifiLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_wifi.cmd"')
     sw_lines.append("")
     return "\r\n".join(sys_lines), "\r\n".join(sw_lines)
 
@@ -584,6 +691,28 @@ def build_dump_typec_battery_cmd() -> str:
             "dir /b C:\\Windows\\System32\\LogFiles\\WDF > C:\\woa_pipa_check\\wdf_logs.txt 2>&1",
             "if exist C:\\Windows\\System32\\LogFiles\\WDF\\*.etl copy /y C:\\Windows\\System32\\LogFiles\\WDF\\*.etl C:\\woa_pipa_check\\ >> C:\\woa_pipa_check\\wdf_logs.txt 2>&1",
             "echo %date% %time% >> C:\\woa_pipa_check\\last_run.txt",
+            "",
+        ]
+    )
+
+
+def build_dump_wifi_cmd() -> str:
+    """Build C:\\woa_pipa_check\\dump_wifi.cmd content for Windows target."""
+    return "\r\n".join(
+        [
+            "@echo off",
+            "if not exist C:\\woa_pipa_check mkdir C:\\woa_pipa_check",
+            "echo ===== PIPA WI-FI / PCIe0 DIAGNOSTICS %date% %time% ===== > C:\\woa_pipa_check\\wifi_last_run.txt",
+            "if exist C:\\woa_pipa_check\\read_pcie_status.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File C:\\woa_pipa_check\\read_pcie_status.ps1 -OutFile C:\\woa_pipa_check\\wifi_pcie_status.txt >> C:\\woa_pipa_check\\wifi_last_run.txt 2>&1",
+            "pnputil /enum-devices /class Net /drivers > C:\\woa_pipa_check\\wifi_pnp_net.txt 2>&1",
+            "pnputil /enum-devices /problem > C:\\woa_pipa_check\\wifi_problem_devices.txt 2>&1",
+            "netsh wlan show drivers > C:\\woa_pipa_check\\wifi_netsh_drivers.txt 2>&1",
+            "netsh wlan show interfaces > C:\\woa_pipa_check\\wifi_netsh_interfaces.txt 2>&1",
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\PCI" /s > C:\\woa_pipa_check\\wifi_reg_pci.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\PNP0A08" /s > C:\\woa_pipa_check\\wifi_reg_pci0.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\qcpep_8480\\Parameters" /s > C:\\woa_pipa_check\\wifi_reg_pep.txt 2>&1',
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Microsoft-Windows-Kernel-PnP\'] and (Level=1 or Level=2 or Level=3)]]" /c:50 /f:text > C:\\woa_pipa_check\\wifi_pnp_events.txt 2>&1',
+            "echo %date% %time% >> C:\\woa_pipa_check\\wifi_last_run.txt",
             "",
         ]
     )
@@ -725,6 +854,8 @@ def run_staging(args: argparse.Namespace) -> int:
     extra_dirs = [Path(e).resolve() for e in args.extra_driver_dir]
 
     typec_battery = bool(args.typec_battery or args.all)
+    wifi = bool(args.wifi or args.wifi_driver_dir or args.all)
+    wifi_driver_dir = Path(args.wifi_driver_dir).resolve() if args.wifi_driver_dir else None
     effective_gpu_stage = "gpu" if (args.all and args.gpu_stage == "none") else args.gpu_stage
 
     execute = bool(args.apply or args.execute)
@@ -754,6 +885,8 @@ def run_staging(args: argparse.Namespace) -> int:
         gpu_stage=effective_gpu_stage,
         kona_root=kona_root,
         typec_battery=typec_battery,
+        wifi=wifi,
+        wifi_driver_dir=wifi_driver_dir,
     )
     fw_files, fw_warnings = discover_firmware_files(firmware_dir, touch_fw_dir, bt_fw_dir)
     cer_path, gop_reg_path = find_support_files(artifacts_dir, staged_dir, cert_cer)
@@ -774,6 +907,9 @@ def run_staging(args: argparse.Namespace) -> int:
         typec_battery=typec_battery,
         usb_typec_keep_on=args.usb_typec_keep_on,
         enable_fast_charge_pump=args.enable_fast_charge_pump,
+        wifi=wifi,
+        pcie_keep_on=args.pcie_keep_on,
+        wcn_vote_ldo16a=args.wcn_vote_ldo16a,
     )
     sys_reg_txt, sw_reg_txt = build_offline_reg_files(
         display_keep_on=args.display_keep_on,
@@ -781,12 +917,16 @@ def run_staging(args: argparse.Namespace) -> int:
         typec_battery=typec_battery,
         usb_typec_keep_on=args.usb_typec_keep_on,
         enable_fast_charge_pump=args.enable_fast_charge_pump,
+        wifi=wifi,
+        pcie_keep_on=args.pcie_keep_on,
+        wcn_vote_ldo16a=args.wcn_vote_ldo16a,
     )
 
     print("=== woa-pipa Offline Driver & Unattend Stager ===")
     print(f"Mode           : {'APPLY (WRITING TO TARGET)' if execute else 'DRY-RUN (no changes written)'}")
     print(f"Target root    : {win_root}")
     print(f"Type-C/Battery : {'enabled' if typec_battery else 'disabled'} (UsbTypecKeepOn={args.usb_typec_keep_on}, EnableFastChargePump={args.enable_fast_charge_pump})")
+    print(f"Wi-Fi (PCIe0)  : {'enabled' if wifi else 'disabled'} (PcieKeepOn={args.pcie_keep_on}, WcnVoteLdo16a={args.wcn_vote_ldo16a})")
     print(f"GPU stage      : {effective_gpu_stage}")
     print(f"Driver packages: {len(packages)}")
     for rel, src in packages:
@@ -884,6 +1024,13 @@ def run_staging(args: argparse.Namespace) -> int:
         check_dir = win_root / "woa_pipa_check"
         check_dir.mkdir(parents=True, exist_ok=True)
         (check_dir / "dump_typec_battery.cmd").write_text(build_dump_typec_battery_cmd(), encoding="ascii")
+    if wifi:
+        check_dir = win_root / "woa_pipa_check"
+        check_dir.mkdir(parents=True, exist_ok=True)
+        ps1_src = REPO_ROOT / "scripts" / "windows" / "read_pcie_status.ps1"
+        if ps1_src.is_file():
+            shutil.copy2(ps1_src, check_dir / "read_pcie_status.ps1")
+        (check_dir / "dump_wifi.cmd").write_text(build_dump_wifi_cmd(), encoding="ascii")
 
     if args.apply_offline_reg:
         if not shutil.which("hivexregedit"):
@@ -933,10 +1080,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--extra-driver-dir", action="append", default=[], help="Additional driver directory to stage (repeatable)")
     ap.add_argument("--gpu-stage", choices=("none", "deps", "gpu"), default="none", help="Include staged GPU _DEP drivers ('deps') or full qcdx8250_pipa ('gpu')")
     ap.add_argument("--typec-battery", action="store_true", help="Include Kona Type-C/Battery INFs (batch_typec_battery.txt), custom pipausbc/pipabatt, UsbTypecKeepOn/EnableFastChargePump defaults, and dump_typec_battery.cmd")
-    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery and full --gpu-stage gpu when --gpu-stage is omitted)")
+    ap.add_argument("--wifi", action="store_true", help="Enable QCA6390 PCIe0 Wi-Fi defaults (PcieKeepOn/WcnVoteLdo16a), auto-discover staged_drivers/qca6390_wifi_arm64, and stage read_pcie_status.ps1 + dump_wifi.cmd")
+    ap.add_argument("--wifi-driver-dir", help="Explicit directory containing WHQL-signed QCA6390 (PCI\\VEN_17CB&DEV_1101) ARM64 driver package (implies --wifi)")
+    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery, --wifi, and full --gpu-stage gpu when --gpu-stage is omitted)")
     ap.add_argument("--display-keep-on", type=int, choices=(0, 1), default=1, help="GpuDisplayKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--usb-typec-keep-on", type=int, choices=(0, 1), default=1, help="UsbTypecKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--enable-fast-charge-pump", type=int, choices=(0, 1), default=0, help="EnableFastChargePump registry value for pipabatt (default: 0, safe monitor-only)")
+    ap.add_argument("--pcie-keep-on", type=int, choices=(0, 1), default=1, help="PcieKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--wcn-vote-ldo16a", type=int, choices=(0, 1), default=1, help="WcnVoteLdo16a registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--cleanup-genpass", action="store_true", help="Stage/merge offline genpass.inf cleanup for ACPI\\QCOM257D and ACPI\\QCOM250D even if hivexregedit --export is unavailable")
     ap.add_argument("--unattend", help=f"Base unattend.xml template (default: {DEFAULT_UNATTEND})")
     ap.add_argument("--password", help="Override local 'pipa' account password in unattend.xml")

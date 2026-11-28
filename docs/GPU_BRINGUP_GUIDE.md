@@ -1,57 +1,57 @@
-# دليل تشغيل وتجربة كرت الشاشة والشاشة على Xiaomi Pad 6 (`pipa`) — المراحل 3 و4 و5
+# Adreno 650 GPU & Display Bring-up Guide on Xiaomi Pad 6 (`pipa`) — Phases 3, 4 & 5
 
-هذا الدليل يشرح خطوة بخطوة كيفية تجهيز وتثبيت واختبار حزمة الرسوميات الكاملة (**Adreno 650 / Display MDSS / Venus**) على جهاز **Xiaomi Pad 6 (`pipa` — SM8250-AC)** بأمان تام باستخدام **`fastboot boot`** دون تعديل دائم لصورة UEFI الأساسية.
+This step-by-step guide explains how to prepare, stage, and verify the full graphics stack (**Adreno 650 / Display MDSS / Venus**) on the **Xiaomi Pad 6 (`pipa` — SM8250-AC)** safely using **`fastboot boot`** without permanently flashing test UEFI images over stock boot.
 
 ---
 
-## 0. قواعد الأمان الإلزامية قبل البدء
+## 0. Mandatory Safety Rules Before Starting
 
-1. **لا تقم بعمل `fastboot flash` لصورة UEFI الاختبارية أبداً** — استخدم دائماً:
+1. **Never `fastboot flash` a test UEFI image** before full verification — always use:
    ```bat
    fastboot boot Mu-pipa-RELEASE.img
    ```
-   بهذا يظل النظام قادراً على العودة تلقائياً عند إعادة التشغيل في حال تعثّر أي تعريف.
-2. **عند الدخول لوضع UEFI Mass Storage** (اضغط مطولاً على زر **خفض الصوت `Vol Down`** عند ظهور شاشة Silicium):
-   - إذا ظهرت نافذة من Windows تطلب **تهيئة القرص (Initialize Disk)** أو إصلاحه، **اضغط إلغاء (Cancel) فوراً**.
-3. **النسخ الاحتياطي التلقائي والاسترجاع**:
-   - سكربت `phase11_gpu_stack.ps1` ينفذ نفس فحوصات القرص والقسم `35` (`241330814976` بايت) الموجودة في `phase5_drivers.ps1` ويأخذ نسخة كاملة من مجلد `Windows\System32\config` قبل أي تعديل ويحفظ مسارها في `LAST_CONFIG_SNAPSHOT.txt`.
-   - في حال حدوث أي مشكلة أثناء الإقلاع، أدخل التابلت في UEFI Mass Storage وشغّل:
+   That way a simple reboot restores the prior boot image if any driver fails or hangs.
+2. **When entering UEFI Mass Storage mode** (hold **Vol Down** at the Silicium boot screen, or boot `Mu-pipa-automsc.img`):
+   - If Windows shows a popup asking to **Initialize Disk** or format/repair a drive, **click Cancel immediately**.
+3. **Automatic Backup & Recovery**:
+   - `phase11_gpu_stack.ps1` performs the same 4K GPT disk/partition validation checks as `phase5_drivers.ps1` and snapshots the full `Windows\System32\config` hive directory before making edits, saving its path in `LAST_CONFIG_SNAPSHOT.txt`.
+   - If boot fails after driver changes, enter UEFI Mass Storage mode and run:
      ```bat
      scripts\windows\RUN_PHASE5_UNDO2.bat
      ```
-4. **لا تنسخ أي ملفات ثنائية أو خاصة** (`.sys`, `.mbn`, `.bin`, `.cat`, `.pfx`, `.inf` الخاصة بـ Kona) داخل مستودع `woa-pipa/`. مكان التجهيز المحلي هو `staged_drivers/` خارج المستودع.
+4. **Never commit proprietary binaries** (`.sys`, `.mbn`, `.bin`, `.cat`, `.pfx`, or Kona `.inf` files) inside `woa-pipa/`. Keep all staged binaries outside the repository under `staged_drivers/`.
 
 ---
 
-## 1. تحميل مخرجات البناء من GitHub Actions (CI Artifacts)
+## 1. Downloading GitHub Actions CI Artifacts
 
-بعد دمج أو تشغيل سير العمل في GitHub Actions، حمّل المخرجات التالية من أحدث تشغيل ناجح:
+After pushing or running the CI workflows, download the latest artifacts from successful runs:
 
-1. **`pipa-uefi-images`** (من `.github/workflows/build-uefi.yml`):
-   - يحتوي على `Mu-pipa-RELEASE.img` و`Mu-pipa-DEBUG.img` و`pipa_k-DSDT.aml`.
-   - مبنية بخيار `--pipa-gpu` في `acpi/make_pipa_k.py` لتصحيح عناوين `GPU0._CRS` (`0x03D00000` / `0x03D60000` / `0x03D90000` / `0x0B290000` / `0x0B490000`) وحماية أرجل اللمس `GPIO 8..11` و`GPIO 36` من إعادة ضبط `TLMMGPIO` (توجيهها إلى `GPIO 66` `sde_te`).
-2. **`pipa-drivers-arm64`** (من `.github/workflows/qcpep8250-arm64.yml`):
-   - يحتوي على التعريفات المبنية والموقّعة اختبارياً:
+1. **`pipa-uefi-images`** (from `.github/workflows/build-uefi.yml`):
+   - Contains `Mu-pipa-qpep8250.img`, `Mu-pipa-pcie-dbg.img`, `Mu-pipa-automsc.img` (or `Mu-pipa-RELEASE.img` / `Mu-pipa-DEBUG.img`), and `pipa_k-DSDT.aml`.
+   - Built with `--pipa-gpu` in `acpi/make_pipa_k.py` to patch `GPU0._CRS` physical bases (`0x03D00000` / `0x03D60000` / `0x03D90000` / `0x0B290000` / `0x0B490000`) and protect touch pins `GPIO 8..11` / `GPIO 36` from PEP `TLMMGPIO` toggling (remapping to `GPIO 66` `sde_te`).
+2. **`pipa-drivers-arm64`** (from `.github/workflows/qcpep8250-arm64.yml`):
+   - Contains the CI-built, test-signed ARM64 driver packages:
      * `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`)
      * `ktz8866/` (`ktz8866.sys`, `ktz8866.inf`, `ktz8866.cat`)
-     * `nt36532spi/` و`pipapwr/`
-     * شهادة التوقيع الاختباري `pipa_test_cert.cer` و`pipa_test_cert.pfx` (كلمة المرور الافتراضية `pipa`).
+     * `nt36532spi/`, `pipapwr/`, `pipabt/`, `pipausbc/`, and `pipabatt/`
+     * Test signing certificates `pipa_test_cert.cer` and `pipa_test_cert.pfx` (default PFX password: `pipa`).
 
-يمكنك التحميل عبر واجهة GitHub أو عبر GitHub CLI:
+Download via the GitHub web UI or GitHub CLI:
 
 ```bash
-# مثال للتحميل عبر gh CLI إلى مجلد artifacts/ داخل مساحة العمل
+# Example download via gh CLI into artifacts/ under your workspace
 gh run download --name pipa-uefi-images --dir artifacts/pipa-uefi-images
 gh run download --name pipa-drivers-arm64 --dir artifacts/pipa-drivers-arm64
 ```
 
-> **ملاحظة:** على جهاز Windows الذي ستشغّل عليه السكربتات، ضع مخرجات `pipa-drivers-arm64` في `artifacts\pipa-drivers-arm64\` (أو مرّر مسارها عبر `-ArtifactsDir`).
+> **Note:** On the Windows host running deployment scripts, place `pipa-drivers-arm64` under `artifacts\pipa-drivers-arm64\` (or pass its location via `-ArtifactsDir`).
 
 ---
 
-## 2. تجهيز حزمة GPU والتبعيات محلياً (`prepare_pipa_gpu_driver.py`)
+## 2. Preparing the GPU Package & Dependencies Locally (`prepare_pipa_gpu_driver.py`)
 
-على نظام Linux (حيث توجد ملفات `pipa_firmware/` و`kona_bsp/`):
+On Linux (where `pipa_firmware/` and `kona_bsp/` live alongside `woa-pipa/`):
 
 ```bash
 cd /run/media/eslam/linux/woa/woa-pipa
@@ -62,22 +62,22 @@ python3 -B scripts/prepare_pipa_gpu_driver.py \
   --out-dir staged_drivers
 ```
 
-ما الذي يقوم به السكربت؟
-1. يدمج فيرموير Xiaomi الموقّع باستخدام `scripts/pil_squash.py` ويتحقق من سلامة ELF (`validate_elf`):
-   - `pipa_firmware/gpu/a650_zap.mdt` (+ `.b00..b02`) -> `staged_drivers/qcdx8250_pipa/qcdxkmsuc8250.mbn` مع مطابقة **SHA-256** لملف `a650_zap.elf`.
+What the script does:
+1. Squashes Xiaomi signed firmware segments using `scripts/pil_squash.py` and verifies ELF integrity (`validate_elf`):
+   - `pipa_firmware/gpu/a650_zap.mdt` (+ `.b00..b02`) -> `staged_drivers/qcdx8250_pipa/qcdxkmsuc8250.mbn`, checking **SHA-256** against `a650_zap.elf`.
    - `pipa_firmware/video/venus.mdt` (+ `.b00..b19`) -> `staged_drivers/qcdx8250_pipa/qcvss8250.mbn`.
-2. ينسخ تعريف الرسوميات `kona_bsp/Drivers/Graphics/DXKM` إلى `staged_drivers/qcdx8250_pipa/` مع حفظ نسخة احتياطية من ملفات `.mbn` الأصلية داخل `staged_drivers/kona_orig_mbn/`.
-3. يولّد داخل `staged_drivers/qcdx8250_pipa/` فقط:
-   - `pipa_panel_gop_handoff.reg`: إعدادات لوحة Xiaomi Pad 6 (`1800x2880` Dual-DSI 60/120/144Hz، وحماية `GpuDisplayKeepOn=1`).
-   - `resign_qcdx8250_win.ps1`: سكربت Windows يعيد بناء `qcdx8250.cat` عبر `Inf2Cat.exe` ويوقّعه عبر `signtool.exe` باستخدام `pipa_test_cert.pfx` (**ضروري جداً** لأن استبدال `.mbn` يبطل التوقيع/الهاش الأصلي في `qcdx8250.cat`).
-4. ينسخ مجلدات تبعيات `_DEP` الثمانية من `kona_bsp/Drivers/` إلى `staged_drivers/gpu_deps_pipa/`:
+2. Copies the graphics driver from `kona_bsp/Drivers/Graphics/DXKM` into `staged_drivers/qcdx8250_pipa/`, backing up the original `.mbn` files in `staged_drivers/kona_orig_mbn/`.
+3. Generates inside `staged_drivers/qcdx8250_pipa/` only:
+   - `pipa_panel_gop_handoff.reg`: Xiaomi Pad 6 panel geometry/refresh settings (`1800x2880` Dual-DSI 60/120/144 Hz) and `GpuDisplayKeepOn=1`.
+   - `resign_qcdx8250_win.ps1`: Windows script to regenerate `qcdx8250.cat` with `Inf2Cat.exe` and test-sign it via `signtool.exe` using `pipa_test_cert.pfx` (**mandatory** because replacing `.mbn` firmware invalidates the original catalog hash).
+4. Copies the 8 `_DEP` dependency driver folders from `kona_bsp/Drivers/` into `staged_drivers/gpu_deps_pipa/`:
    - `SOC/TrEE`, `SOC/System/CacheController`, `SOC/HexagonLoader`, `SOC/SMMU`, `SOC/IOMMU`, `SOC/ResetPower/ResetProtectionEnabler`, `SOC/System/SCM`, `Subsystems/CombinedSubsystem`.
 
-انقل مجلدي `staged_drivers/qcdx8250_pipa/` و`staged_drivers/gpu_deps_pipa/` (أو شاركهما) إلى جهاز Windows الذي يعمل عليه التابلت.
+Transfer or share `staged_drivers/qcdx8250_pipa/` and `staged_drivers/gpu_deps_pipa/` to the Windows host used for tablet deployment.
 
-### إعادة توقيع `qcdx8250.cat` على Windows (قبل المرحلة 5)
+### Re-signing `qcdx8250.cat` on Windows (Before Phase 5)
 
-إذا كان Windows SDK + WDK مثبتين على جهاز Windows، يمكن تشغيل السكربت يدوياً (أو ترك `RUN_PHASE11_STAGE4_GPU.bat` يشغّله تلقائياً):
+If Windows SDK + WDK are installed on your Windows host, run manually (or let `RUN_PHASE11_STAGE4_GPU.bat` invoke it automatically):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\staged_drivers\qcdx8250_pipa\resign_qcdx8250_win.ps1" `
@@ -86,57 +86,57 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\staged_drivers\qcdx8
 
 ---
 
-## 3. المرحلة الثالثة (`Stage 3`): حقن واختبار تبعيات `_DEP` + `qcpep8250` + `ktz8866`
+## 3. Stage 3: Injecting & Testing `_DEP` Dependencies + `qcpep8250` + `ktz8866`
 
-نبدأ باختبار طبقة التبعيات أولاً **بدون** تعريف GPU الكامل، للتأكد من عدم وجود أي BSOD (`0x14B` / `0x14E`) أو تعليق للنظام:
+Verify the dependency stack first **without** the full GPU driver to rule out early BSODs (`0x14B` / `0x14E`) or system hangs:
 
-1. أدخل التابلت في وضع **UEFI Mass Storage** (`Vol Down` عند شاشة Silicium).
-2. شغّل كمسؤول على Windows:
+1. Put the tablet into **UEFI Mass Storage** mode (`Vol Down` at the Silicium screen).
+2. Run as Administrator on Windows:
    ```bat
    scripts\windows\RUN_PHASE11_STAGE3_DEPS.bat
    ```
-   هذا السكربت يستدعي `phase11_gpu_stack.ps1 -Stage Deps` ويقوم بـ:
-   - أخذ نسخة احتياطية كاملة من `System32\config` وتسجيلها في `LAST_CONFIG_SNAPSHOT.txt`.
-   - استيراد `pipa_test_cert.cer` إلى `AuthRoot` و`TrustedPublisher` في سجل النظام غير المتصل (`SOFTWARE`).
-   - حقن تعريفات `scripts/windows/batch_gpu_deps.txt` عبر `DISM`.
-   - حقن `qcpep8250` و`ktz8866` الموقّعين من CI.
-   - ضبط `CrashControl` (`AutoReboot=0`) وضبط `GpuDisplayKeepOn=1` تحت `Services\qcpep\Parameters` (و`qcpep_8480\Parameters`).
-   - وضع علامة إعادة التثبيت (`ConfigFlags=0x20`) على أجهزة `QCOM2576`, `QCOM258C`, `QCOM251B`, `QCOM2509`, `QCOM259B` (و`QCOM2519`, `PIPA8866`).
-   - تفريغ السجل (`reg unload`) وإزالة حرف القرص المؤقت بأمان.
-3. اخرج من Mass Storage (`Vol Up`) وأقلع إلى fastboot ثم اختبر بصورة UEFI الجديدة:
+   This invokes `phase11_gpu_stack.ps1 -Stage Deps` and:
+   - Takes a full snapshot of `System32\config` and records its path in `LAST_CONFIG_SNAPSHOT.txt`.
+   - Imports `pipa_test_cert.cer` into offline `AuthRoot` and `TrustedPublisher` stores (`SOFTWARE` hive).
+   - Injects `scripts/windows/batch_gpu_deps.txt` drivers via `DISM`.
+   - Injects CI-signed `qcpep8250` and `ktz8866`.
+   - Configures `CrashControl` (`AutoReboot=0`) and sets `GpuDisplayKeepOn=1` under `Services\qcpep\Parameters` (and `qcpep_8480\Parameters`).
+   - Sets reinstall flag (`ConfigFlags=0x20`) on `QCOM2576`, `QCOM258C`, `QCOM251B`, `QCOM2509`, `QCOM259B` (plus `QCOM2519`, `PIPA8866`).
+   - Unloads registry hives and cleans up temporary drive-letter mappings safely.
+3. Exit Mass Storage (`Vol Up`), enter fastboot, and test boot the UEFI image:
    ```bat
    fastboot boot Mu-pipa-RELEASE.img
    ```
-4. تحقق من:
-   - وصول Windows إلى سطح المكتب دون أخطاء.
-   - استمرار عمل شاشة UEFI GOP، واللمس (`nt36532spi`)، والبلوتوث (`pipapwr`)، والإضاءة الخلفية (`ktz8866`).
+4. Verify:
+   - Windows reaches the desktop cleanly without bugchecks.
+   - UEFI GOP display, touch (`nt36532spi`), Bluetooth (`pipapwr`), and backlight (`ktz8866`) keep working.
 
 ---
 
-## 4. تفعيل KDNET والاتصال عبر WinDbg (`pipa_gpu_watch.txt`)
+## 4. Enabling KDNET & Connecting WinDbg (`pipa_gpu_watch.txt`)
 
-لمراقبة تحميل التعريفات وقراءة مسجلات GPUCC/DISPCC/SMMU لحظة بلحظة قبل مرحلة الرسوميات:
+To monitor driver loading and inspect GPUCC/DISPCC/SMMU registers live before enabling graphics:
 
-1. أدخل التابلت في **UEFI Mass Storage** وشغّل:
+1. Enter **UEFI Mass Storage** and run:
    ```bat
    scripts\windows\RUN_PHASE9_KD_ON.bat
    ```
-   (لإيقافه لاحقاً: `scripts\windows\RUN_PHASE9_KD_OFF.bat`).
-2. على جهاز Windows افتح **WinDbg**:
+   (Disable later with `scripts\windows\RUN_PHASE9_KD_OFF.bat`).
+2. On the Windows host, open **WinDbg**:
    - **File -> Attach to kernel -> Net**
-   - Port: `50000` | Key: `1.2.3.4` | فعّل **Break on connection**.
-3. شغّل التابلت عبر:
+   - Port: `50000` | Key: `1.2.3.4` | Enable **Break on connection**.
+3. Boot the tablet via:
    ```bat
    fastboot boot Mu-pipa-RELEASE.img
    ```
-4. عند أول توقف (`brk`) في WinDbg نفّذ:
+4. At initial breakpoint (`brk`) in WinDbg, execute:
    ```text
    $$< C:\path\to\woa-pipa\debug\windbg\pipa_gpu_watch.txt
    ```
-   سيقوم السكربت تلقائياً بـ:
-   - تفعيل رسائل `IHVDRIVER`: `ed nt!Kd_IHVDRIVER_Mask 0xf`
-   - وضع نقاط توقف عند تحميل: `qcpep.sys`, `qcpil8250.sys`, `qcsmmu8250.sys`, `qcdxkm8250.sys` (وبقية تعريفات `_DEP`).
-   - توفير أوامر/اختصارات فحص المسجلات الفيزيائية (عند تشغيل ساعاتها):
+   The script automatically:
+   - Enables `IHVDRIVER` output: `ed nt!Kd_IHVDRIVER_Mask 0xf`
+   - Places module-load breakpoints on `qcpep.sys`, `qcpil8250.sys`, `qcsmmu8250.sys`, `qcdxkm8250.sys` (and other `_DEP` modules).
+   - Provides physical register inspection shortcuts (once clocks are active):
      ```text
      !dd [uc] 0x3d90000 L20   $$ GPUCC (cx_gdsc=+0x106c, gpu_cc_cx_gmu_clk=+0x1098, cxo=+0x109c)
      !dd [uc] 0xaf00000 L20   $$ DISPCC (mdss_mdp=+0x200c, mdss_core_gdsc=+0x3000)
@@ -145,51 +145,51 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\staged_drivers\qcdx8
 
 ---
 
-## 5. المرحلة الخامسة (`Stage 5a`): تفعيل GPU 3D / GMU مع `GpuDisplayKeepOn=1`
+## 5. Stage 5a: Enabling 3D GPU / GMU with `GpuDisplayKeepOn=1`
 
-بعد نجاح المرحلة 3 واتصال KDNET (يوصى ببقاء KDNET مفعلاً في أول إقلاع):
+After Stage 3 passes and KDNET is connected (keep KDNET active for first GPU boot):
 
-1. أدخل التابلت في **UEFI Mass Storage**.
-2. شغّل كمسؤول على Windows:
+1. Put the tablet into **UEFI Mass Storage**.
+2. Run as Administrator on Windows:
    ```bat
    scripts\windows\RUN_PHASE11_STAGE4_GPU.bat
    ```
-   (يعادل `phase11_gpu_stack.ps1 -Stage Gpu -DisplayKeepOn 1`):
-   - يتحقق من أن `qcdx8250.cat` أعيد توقيعه (أو يشغّل `resign_qcdx8250_win.ps1` تلقائياً إذا كان WDK متوفراً).
-   - يستورد `pipa_test_cert.cer` إلى `AuthRoot` و`TrustedPublisher`.
-   - يطبّق `pipa_panel_gop_handoff.reg` مع بقاء `GpuDisplayKeepOn=1` (يحمي ساعات العرض `disp_cc_mdss_*` و`mdss_core_gdsc` من الإطفاء أثناء انتقالات D3/F-state الأولية).
-   - يضع `ConfigFlags=0x20` على `QCOM253A` (`\_SB.GPU0`).
-   - يثبت `C:\pipa-logs\dump_gpu.cmd` في `Run` لتشغيل `pnputil` و`dxdiag /t C:\pipa-logs\dxdiag.txt` تلقائياً عند تسجيل الدخول.
-   - يحقن `staged_drivers\qcdx8250_pipa\qcdx8250.inf` عبر `DISM`.
-3. اخرج من Mass Storage وأقلع عبر:
+   (Equivalent to `phase11_gpu_stack.ps1 -Stage Gpu -DisplayKeepOn 1`):
+   - Verifies `qcdx8250.cat` is re-signed (or runs `resign_qcdx8250_win.ps1` automatically if WDK is present).
+   - Imports `pipa_test_cert.cer` into `AuthRoot` and `TrustedPublisher`.
+   - Applies `pipa_panel_gop_handoff.reg` with `GpuDisplayKeepOn=1` (prevents `disp_cc_mdss_*` clocks and `mdss_core_gdsc` from collapsing during early D3/F-state transitions).
+   - Sets `ConfigFlags=0x20` on `QCOM253A` (`\_SB.GPU0`).
+   - Installs `C:\pipa-logs\dump_gpu.cmd` under `Run` to capture `pnputil` and `dxdiag /t C:\pipa-logs\dxdiag.txt` on logon.
+   - Injects `staged_drivers\qcdx8250_pipa\qcdx8250.inf` via `DISM`.
+3. Exit Mass Storage and boot:
    ```bat
    fastboot boot Mu-pipa-RELEASE.img
    ```
-4. راقب WinDbg وتحقق بعد تسجيل الدخول من:
-   - عدم وجود شاشة سوداء أو أخطاء Code 43 / Code 10 في **Device Manager** (`Display adapters`).
-   - مخرجات التقارير في التابلت داخل `C:\pipa-logs\`:
+4. Watch WinDbg and verify after logon:
+   - No black screen and no Code 43 / Code 10 in **Device Manager** (`Display adapters`).
+   - Logs inside `C:\pipa-logs\`:
      * `gpu-display-devices.txt`
      * `gpu-problem-devices.txt`
-     * `dxdiag.txt` (تحقق من ظهور بطاقة Adreno وتفعيل Direct3D / OpenCL / Vulkan).
+     * `dxdiag.txt` (verify Adreno adapter is active with Direct3D / OpenCL / Vulkan).
 
 ---
 
-## 6. المرحلة الخامسة ب (`Stage 5b`): اختبار `GpuDisplayKeepOn=0`، ترددات 120Hz/144Hz، وإطفاء الشاشة عبر `ktz8866`
+## 6. Stage 5b: Testing `GpuDisplayKeepOn=0`, 120Hz/144Hz Refresh Rates & Display Power Off (`ktz8866`)
 
-بعد ثبات العرض في المرحلة `5a`:
+Once Stage 5a display output is stable:
 
-1. **تعطيل قفل بقاء ساعات العرض (`GpuDisplayKeepOn=0`)**:
-   - أدخل التابلت في **UEFI Mass Storage** وشغّل:
+1. **Disable the display clock keep-on lock (`GpuDisplayKeepOn=0`)**:
+   - Enter **UEFI Mass Storage** and run:
      ```bat
      scripts\windows\RUN_PHASE11_STAGE4_GPU.bat -DisplayKeepOn 0
      ```
-   - أقلع عبر `fastboot boot Mu-pipa-RELEASE.img` وتأكد أن `qcpep` يدير `mdss_core_gdsc` وساعات `disp_cc_mdss_*` دون شاشة سوداء أو تجمد.
-2. **اختبار ترددات الشاشة (`60 / 120 / 144 Hz`)**:
-   - افتح في Windows: **Settings -> System -> Display -> Advanced display**.
-   - اختبر التبديل بين `60 Hz` و`120 Hz` و`144 Hz` وتحقق من ثبات الصورة وعدم وجود وميض أو تشوّه (DSC Dual-DSI).
-3. **اختبار إطفاء الشاشة والسكون والتحكم بالإضاءة عبر `ktz8866`**:
-   - اضغط زر الطاقة لإطفاء الشاشة (أو انتظر مهلة إيقاف الشاشة في Windows):
-     * يجب أن يتلقى تعريف `ktz8866.sys` إشعار `GUID_CONSOLE_DISPLAY_STATE` (`0` = `PowerMonitorOff`) ويُطفئ الإضاءة الخلفية بالكامل، ثم يستعيد مستوى السطوع المحفوظ عند الاستيقاظ (`1` = `PowerMonitorOn`)، ويخفّضه عند التعتيم (`2` = `PowerMonitorDim`).
-   - يمكن اختبار السطوع برمجياً عبر واجهة `\\.\PipaBacklight` (أو قيمة السجل `Brightness` من `0` إلى `2047`) ومراقبة عدم تأثر شاشة اللمس `NT36532` (بقاء تغذية الانحياز `LCM_POS`/`LCM_NEG` مستقرة أثناء إطفاء الإضاءة).
-4. **عند اكتمال الاختبار والنجاح الكامل**:
-   - يمكنك إيقاف KDNET عبر `scripts\windows\RUN_PHASE9_KD_OFF.bat` لتحسين سرعة الإقلاع اليومي.
+   - Boot with `fastboot boot Mu-pipa-RELEASE.img` and confirm `qcpep` manages `mdss_core_gdsc` and `disp_cc_mdss_*` clocks cleanly without black screens or hangs.
+2. **Test Refresh Rates (`60 / 120 / 144 Hz`)**:
+   - Open Windows **Settings -> System -> Display -> Advanced display**.
+   - Switch between `60 Hz`, `120 Hz`, and `144 Hz` and check for image stability without flicker or corruption (DSC Dual-DSI).
+3. **Test Display Sleep / Backlight Control via `ktz8866`**:
+   - Press the power button to turn off the display (or wait for Windows display timeout):
+     * `ktz8866.sys` should receive `GUID_CONSOLE_DISPLAY_STATE` (`0` = `PowerMonitorOff`), switch off backlight cleanly, restore saved brightness on wake (`1` = `PowerMonitorOn`), and dim smoothly (`2` = `PowerMonitorDim`).
+   - Brightness can also be exercised programmatically via `\\.\PipaBacklight` (or registry value `Brightness` `0..2047`) while checking that `NT36532` touch keeps stable panel bias (`LCM_POS`/`LCM_NEG`) across backlight-off transitions.
+4. **Once verification is complete**:
+   - Disable KDNET via `scripts\windows\RUN_PHASE9_KD_OFF.bat` for faster daily boot times.

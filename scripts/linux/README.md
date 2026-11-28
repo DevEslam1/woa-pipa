@@ -2,7 +2,7 @@
 
 Pure-Python 3 stdlib tools for installing **Windows 11 ARM64** onto **Xiaomi Pad 6 (`pipa`, 128 GB / 256 GB / 512 GB UFS LUN0)** from Linux, Termux/recovery, or another Android/Linux device over USB Mass Storage — without needing a Windows PC.
 
-For the full end-to-end installation guide (including Windows host usage), see [`docs/INSTALLATION_GUIDE.md`](../../docs/INSTALLATION_GUIDE.md). For Adreno 650 GPU / display bring-up after base installation, see [`docs/GPU_BRINGUP_GUIDE.md`](../../docs/GPU_BRINGUP_GUIDE.md).
+For the full end-to-end installation guide (including Windows host usage), see [`docs/INSTALLATION_GUIDE.md`](../../docs/INSTALLATION_GUIDE.md). For Adreno 650 GPU / display bring-up after base installation, see [`docs/GPU_BRINGUP_GUIDE.md`](../../docs/GPU_BRINGUP_GUIDE.md). For USB Type-C / PD / Battery bring-up, see [`docs/TYPEC_BATTERY_GUIDE.md`](../../docs/TYPEC_BATTERY_GUIDE.md). For PCIe0 / QCA6390 Wi-Fi bring-up, see [`docs/WIFI_BRINGUP_GUIDE.md`](../../docs/WIFI_BRINGUP_GUIDE.md).
 
 ---
 
@@ -115,9 +115,9 @@ What `--apply` does:
 
 ---
 
-## Step 4: Standalone Offline Driver / GPU / Firmware Staging
+## Step 4: Standalone Offline Driver / GPU / Type-C / Wi-Fi / Firmware Staging
 
-You can also run `stage_drivers_offline.py` independently against any mounted Windows partition (for example, to add GPU `_DEP` drivers or `qcdx8250_pipa` later):
+You can also run `stage_drivers_offline.py` independently against any mounted Windows partition (for example, to add GPU `_DEP` drivers, `qcdx8250_pipa`, Type-C/Battery, or QCA6390 Wi-Fi later; pass `--all` to stage the full stack, or `--wifi` / `--wifi-driver-dir` specifically for Wi-Fi):
 
 ```bash
 # Dry-run preview first
@@ -127,20 +127,22 @@ python3 -B scripts/linux/stage_drivers_offline.py \
   --staged-dir /path/to/staged_drivers \
   --kona-drivers /path/to/kona_bsp/Drivers \
   --firmware-dir /path/to/pipa_firmware \
-  --gpu-stage deps
+  --gpu-stage deps \
+  --wifi
 
-# Apply
+# Apply full stack (GPU + Type-C/Battery + Wi-Fi registry/diagnostics + auto-discovered drivers)
 sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --win-root /mnt/pipa_win \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
   --staged-dir /path/to/staged_drivers \
-  --kona-drivers /path/to/kona_bsp/Drivers \
+  --kona-root /path/to/kona_bsp \
   --firmware-dir /path/to/pipa_firmware \
-  --gpu-stage deps \
+  --all \
   --apply
 ```
 
 Safety filters enforced automatically by `stage_drivers_offline.py`:
 - Blocks `PPMSettings-8250Profiles.wd.ppkg` (and any `.ppkg`) from being staged.
 - Skips incompatible Kona BSP packages (`qcspi8250`, `qcwlan8250`, `qcuart8250`, `qcbtfmuart8250`).
+- Rejects AMD64-only `.inf` packages when staging `--wifi-driver-dir` / `staged_drivers/qca6390_wifi_arm64`.
 - Backs up existing `unattend.xml` (and `System32\config` when `--apply-offline-reg` is used) before editing.

@@ -1,15 +1,15 @@
 # Roadmap: Windows 11 ARM64 on Xiaomi Pad 6 (pipa)
-_Last updated 2026-11-17._
+_Last updated 2026-11-29._
 
 | Phase | State |
 |---|---|
 | 0: Backups / ground truth | ✅ 113 partitions + GPTs MD5-verified (kept offline, not in this repo) |
-| 1: UEFI from source | ✅ Upstream Mu-Silicium main (fb4efb3) + RAM-manager patch; flashed to `boot_a` (ufsdepscm DSDT) |
-| 2: Windows install + first boot | ✅ Win11 Pro 22621, unattended; `RUN_REBUILD_KNOWN_GOOD.bat` reinstalls + known-good drivers |
-| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (Kona IDs, PEPH, UFS `_DEP`, package counts) |
-| 3b: Kona BSP base drivers | ✅ SCM, ACPI, SPMI, PMIC core/apps/ext/GPIO, BAM, GPI, GLINK, VCM, RPEN, PMIC TCC, TCPM |
-| 3c: **PEP** | 🔧 in progress, kernel debugger; see `docs/PEP_FINDINGS.md` |
-| 4+: buses, peripherals | ⏳ blocked on PEP |
+| 1: UEFI from source | ✅ Upstream Mu-Silicium + RAM/PCIe0 (`PcieInitDxe`) + Type-C/Battery patches; Segment-0 `MCFG` dynamically installed |
+| 2: Windows install + first boot | ✅ Win11 Pro 22621, unattended; Windows (`phase*.ps1`) and Linux (`scripts/linux/install_woa_pipa.py`) installers |
+| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (`--pipa-gpu`, `--pipa-pcie`, `--pcie-nopep`, `--pipa-battery`, `--pipa-typec`) |
+| 3b: Kona BSP + Custom Drivers | ✅ `qcpep8250` (`qcpep.sys`), `ktz8866`, `nt36532spi`, `pipapwr`, `pipabt`, `pipausbc`, `pipabatt` built & signed on ARM64 CI |
+| 3c: **PEP** | ✅ Native clock/GDSC/TLMM/RPMh rails (`GpuDisplayKeepOn`, `UsbTypecKeepOn`, `PcieKeepOn` + `LDO5_A`/`LDO9_A`, `WcnVoteLdo16a`) |
+| 4+: Peripherals | 🔧 GPU (`docs/GPU_BRINGUP_GUIDE.md`), Type-C & Battery (`docs/TYPEC_BATTERY_GUIDE.md`), Wi-Fi PCIe0 (`docs/WIFI_BRINGUP_GUIDE.md`) ready for hardware bring-up |
 
 ## Next steps
 1. **PEP:** remove/adjust `\_SB.UARD` PEP config (or make BUSARB work: find/emulate the bus-arbiter/ICB provider), continue until boot completes with qcpep running.
@@ -17,8 +17,8 @@ _Last updated 2026-11-17._
 3. AOP messages via QMP mailbox (0xC300000) instead of GLINK `rpm_requests` (needed before DSPs). CPU DVFS via EPSS (0x18591000) instead of OSM.
 4. TLMM GPIO + Type-C off `genpass`; admin rights on the tablet install.
 5. I2C/SPI/UART → SMMU (+IORT) → PIL + ADSP/CDSP → PMIC GLINK/UCSI/battery & charging.
-6. Touch: Novatek NT36532 on QUP SE4 SPI (0x990000, IRQ TLMM GPIO 39, per UniXNU-pipa; verify against stock DT).
-7. Wi-Fi/BT (QCA6390), GPU (Adreno 650), audio. Upstream the RAM fix and DSDT fixes.
+6. Touch: Novatek NT36532 on QUP SE4 SPI (`0x990000`) -> `nt36532spi` + `ktz8866`.
+7. Wi-Fi (QCA6390 PCIe0 `17CB:1101`, see [`WIFI_BRINGUP_GUIDE.md`](WIFI_BRINGUP_GUIDE.md)), BT (`pipabt`), GPU (Adreno 650, see [`GPU_BRINGUP_GUIDE.md`](GPU_BRINGUP_GUIDE.md)), Type-C & Battery (`pipausbc` + `pipabatt`, see [`TYPEC_BATTERY_GUIDE.md`](TYPEC_BATTERY_GUIDE.md)), audio.
 
 ## Risks
 | Risk | Mitigation |

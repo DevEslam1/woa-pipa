@@ -187,6 +187,8 @@ typedef struct owners {
     BOOLEAN wcn_vote_ldo16a;
     BOOLEAN wcn_ldo16a_voted;
     BOOLEAN usb_ldo2a_voted;
+    BOOLEAN pcie_ldo5a_voted;
+    BOOLEAN pcie_ldo9a_voted;
     PCALLBACK_OBJECT domain_notification;
     ufs_native_scope_t ufs_native;
     group_vote_t* ufs_group_votes[2]; /* desc sets 1 and 2 */
@@ -6332,11 +6334,12 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
             TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                         "pmic: GPIO provider unavailable after D0");
 #if defined(PEP_TARGET_8250)
-        /* DIAG: live RPMh state of the QCA6390 supply rails (raw value from rail_pack_state).
-         * Tests whether L16A (vddasd, WCN-only) is ever on before any PEP vote is added. */
+        /* DIAG: live RPMh state of the QCA6390 supply & PCIe0 PHY rails (raw value from rail_pack_state).
+         * Tests whether L16A (vddasd) and L5A/L9A (PCIe0 PHY) are on before any PEP vote is added. */
         {
             static const char* const wcn_rails[] = {
-                "PPP_RESOURCE_ID_LDO16_A", "PPP_RESOURCE_ID_SMPS4_A", "PPP_RESOURCE_ID_SMPS5_A",
+                "PPP_RESOURCE_ID_LDO16_A", "PPP_RESOURCE_ID_LDO5_A", "PPP_RESOURCE_ID_LDO9_A",
+                "PPP_RESOURCE_ID_SMPS4_A", "PPP_RESOURCE_ID_SMPS5_A",
                 "PPP_RESOURCE_ID_SMPS6_A", "PPP_RESOURCE_ID_SMPS8_C",
             };
             unsigned wi;
@@ -6359,6 +6362,33 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
             } else {
                 TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
                             "wcn: rail PPP_RESOURCE_ID_LDO16_A vote (3024000uV) ok=%d", wok);
+            }
+        }
+        if (o->pcie_keep_on) {
+            /* PCIe0 QMP PHY supplies (sm8250-xiaomi-pipa.dts vreg_l5a_0p88 / vreg_l9a_1p2):
+             * 880000 uV and 1200000 uV HPM active votes so RPMh cannot drop PHY rails after
+             * boot proxy-consumer release while PCI0 is detached from PEP (--pcie-nopep). */
+            static const uint32_t ldo5a_fields[5] = {RAIL_TYPE_LDO, 880000u, 1u, 4u, 0u};
+            static const uint32_t ldo9a_fields[5] = {RAIL_TYPE_LDO, 1200000u, 1u, 4u, 0u};
+            int pok5 = win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE", "PPP_RESOURCE_ID_LDO5_A",
+                                        ldo5a_fields);
+            int pok9 = win_io_rail_vote(&inst->io, "\\_SB.PEP0.PCIE", "PPP_RESOURCE_ID_LDO9_A",
+                                        ldo9a_fields);
+            o->pcie_ldo5a_voted = pok5 ? TRUE : FALSE;
+            o->pcie_ldo9a_voted = pok9 ? TRUE : FALSE;
+            if (pok5) {
+                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                            "pcie: rail PPP_RESOURCE_ID_LDO5_A vote (880000uV) ok=%d", pok5);
+            } else {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                            "pcie: rail PPP_RESOURCE_ID_LDO5_A vote (880000uV) ok=%d", pok5);
+            }
+            if (pok9) {
+                TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                            "pcie: rail PPP_RESOURCE_ID_LDO9_A vote (1200000uV) ok=%d", pok9);
+            } else {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                            "pcie: rail PPP_RESOURCE_ID_LDO9_A vote (1200000uV) ok=%d", pok9);
             }
         }
         if (o->usb_typec_keep_on) {
@@ -6585,6 +6615,16 @@ NTSTATUS hw_backend_win_d0_quiesce(_In_ WDFDEVICE dev)
                     (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.USB",
                                                "PPP_RESOURCE_ID_LDO2_A");
                     o->usb_ldo2a_voted = FALSE;
+                }
+                if (o->pcie_ldo5a_voted) {
+                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.PCIE",
+                                               "PPP_RESOURCE_ID_LDO5_A");
+                    o->pcie_ldo5a_voted = FALSE;
+                }
+                if (o->pcie_ldo9a_voted) {
+                    (void)win_io_rail_withdraw(&inst->io, "\\_SB.PEP0.PCIE",
+                                               "PPP_RESOURCE_ID_LDO9_A");
+                    o->pcie_ldo9a_voted = FALSE;
                 }
 #endif
                 if (!owners_lock(o)) {
