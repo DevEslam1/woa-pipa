@@ -3,6 +3,7 @@
  * PSTATE_ADJUST apply callback. */
 
 #include "state_txn.h"
+#include "aeob_idx.h"
 #include <string.h>
 
 static int valid_path(const char* path, size_t size)
