@@ -30,6 +30,46 @@ EVT_WDF_DEVICE_D0_ENTRY PwrD0Entry;
 EVT_WDF_DEVICE_D0_EXIT PwrD0Exit;
 EVT_WDF_DEVICE_RELEASE_HARDWARE PwrRelease;
 
+#define RING_SIZE   8192
+#define MAX_PKT     (4 + 1021)
+
+typedef struct _PKT { LIST_ENTRY le; ULONG len; UCHAR type; UCHAR data[1]; } PKT, *PPKT;
+
+typedef struct _FDO_CTX {
+    WDFDEVICE dev;
+    PUCHAR se;                      /* QUP0 SE6, set once the controller is ready (ISR data path) */
+    PUCHAR seMask;                  /* QUP0 SE6 mapped at D0 entry, used to mask a stray interrupt */
+    WDFINTERRUPT irq;
+    BOOLEAN started, ready, childAdded, battAdded;
+    volatile BOOLEAN suspended;
+    volatile BOOLEAN abortWorker;
+    LONG btWorkerRunning;
+    KEVENT btWorkerDone;
+    BOOLEAN haveFwVer;
+    USHORT fwHciRev, fwLmpSub;
+    UCHAR bdaddr[6];
+    /* RX ring (ISR producer, DPC consumer; synchronized with the interrupt lock) */
+    UCHAR ring[RING_SIZE]; ULONG rhead, rtail, rdrop;
+    /* H4 parser (DPC only) */
+    UCHAR pk[1 + MAX_PKT]; ULONG pkn, pkneed; UCHAR pktype; BOOLEAN hdrDone;
+    /* read side */
+    WDFSPINLOCK pktLock;
+    WDFQUEUE ioQueue, evtQueue, aclQueue;
+    LIST_ENTRY evtList, aclList; ULONG evtCount, aclCount;
+    WDFSPINLOCK txLock;    /* spinlock: the WAKE_ACK is sent straight from the RX DPC */
+    BTHX_CAPABILITIES caps;
+    ULONG cntTx, cntEvt, cntAcl, cntSco, isrCount, ioctlLogged, polls, rawLogged;
+    BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep, disableBatteryChild;
+    volatile BOOLEAN ibsAwake; ULONG ibsWakeInd, ibsSleepInd, ibsWakeTimeout;
+    KEVENT wakeAck;
+    WDFSPINLOCK parseLock;
+    WDFTIMER poll;
+} FDO_CTX, *PFDO_CTX;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FDO_CTX, FdoCtx)
+
+typedef struct _PDO_CTX { WDFDEVICE parent; } PDO_CTX, *PPDO_CTX;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PDO_CTX, PdoCtx)
+
 static PUCHAR Map(ULONG pin)
 {
     PHYSICAL_ADDRESS a; a.QuadPart = TLMM_NORTH + 0x1000ull * pin;
@@ -635,46 +675,6 @@ fail:
  *  - RX: uart6 interrupt (GSIV 0x27F from WPWR _CRS): ISR drains the RX FIFO into a ring,
  *        DPC parses H4 (event / ACL) and completes READ_HCI requests or parks packets in a list.
  * ====================================================================================== */
-
-#define RING_SIZE   8192
-#define MAX_PKT     (4 + 1021)
-
-typedef struct _PKT { LIST_ENTRY le; ULONG len; UCHAR type; UCHAR data[1]; } PKT, *PPKT;
-
-typedef struct _FDO_CTX {
-    WDFDEVICE dev;
-    PUCHAR se;                      /* QUP0 SE6, set once the controller is ready (ISR data path) */
-    PUCHAR seMask;                  /* QUP0 SE6 mapped at D0 entry, used to mask a stray interrupt */
-    WDFINTERRUPT irq;
-    BOOLEAN started, ready, childAdded, battAdded;
-    volatile BOOLEAN suspended;
-    volatile BOOLEAN abortWorker;
-    LONG btWorkerRunning;
-    KEVENT btWorkerDone;
-    BOOLEAN haveFwVer;
-    USHORT fwHciRev, fwLmpSub;
-    UCHAR bdaddr[6];
-    /* RX ring (ISR producer, DPC consumer; synchronized with the interrupt lock) */
-    UCHAR ring[RING_SIZE]; ULONG rhead, rtail, rdrop;
-    /* H4 parser (DPC only) */
-    UCHAR pk[1 + MAX_PKT]; ULONG pkn, pkneed; UCHAR pktype; BOOLEAN hdrDone;
-    /* read side */
-    WDFSPINLOCK pktLock;
-    WDFQUEUE ioQueue, evtQueue, aclQueue;
-    LIST_ENTRY evtList, aclList; ULONG evtCount, aclCount;
-    WDFSPINLOCK txLock;    /* spinlock: the WAKE_ACK is sent straight from the RX DPC */
-    BTHX_CAPABILITIES caps;
-    ULONG cntTx, cntEvt, cntAcl, cntSco, isrCount, ioctlLogged, polls, rawLogged;
-    BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep, disableBatteryChild;
-    volatile BOOLEAN ibsAwake; ULONG ibsWakeInd, ibsSleepInd, ibsWakeTimeout;
-    KEVENT wakeAck;
-    WDFSPINLOCK parseLock;
-    WDFTIMER poll;
-} FDO_CTX, *PFDO_CTX;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FDO_CTX, FdoCtx)
-
-typedef struct _PDO_CTX { WDFDEVICE parent; } PDO_CTX, *PPDO_CTX;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PDO_CTX, PdoCtx)
 
 EVT_WDF_INTERRUPT_ISR BtIsr;
 EVT_WDF_INTERRUPT_DPC BtDpc;
