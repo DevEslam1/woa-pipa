@@ -117,7 +117,7 @@ What `--apply` does:
 
 ## Step 4: Standalone Offline Driver / GPU / Type-C / Wi-Fi / Firmware Staging
 
-You can also run `stage_drivers_offline.py` independently against any mounted Windows partition (for example, to add GPU `_DEP` drivers, `qcdx8250_pipa`, Type-C/Battery, or QCA6390 Wi-Fi later; pass `--all` to stage the full stack, or `--wifi` / `--wifi-driver-dir` specifically for Wi-Fi):
+You can also run `stage_drivers_offline.py` independently against any mounted Windows partition (for example, to add GPU `_DEP` drivers, `qcdx8250_pipa`, Type-C/Battery, or QCA6390 Wi-Fi later; pass `--all` to stage the full stack, `--battery-driver {pipafg,kona,both}` to choose between native `pipafg` [default] or Kona `qcbattmngr`, or `--wifi` / `--wifi-driver-dir` specifically for Wi-Fi):
 
 ```bash
 # Dry-run preview first
@@ -144,5 +144,6 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
 Safety filters enforced automatically by `stage_drivers_offline.py`:
 - Blocks `PPMSettings-8250Profiles.wd.ppkg` (and any `.ppkg`) from being staged.
 - Skips incompatible Kona BSP packages (`qcspi8250`, `qcwlan8250`, `qcuart8250`, `qcbtfmuart8250`).
+- Automatically avoids duplicate Windows battery devices by skipping Kona `qcbattmngr8250`/`qcbattminiclass8250` under default `--battery-driver pipafg` (or omitting `pipafg` + setting `pipapwr\DisableBatteryChild=1` under `--battery-driver kona`).
 - Rejects AMD64-only `.inf` packages when staging `--wifi-driver-dir` / `staged_drivers/qca6390_wifi_arm64`.
 - Backs up existing `unattend.xml` (and `System32\config` when `--apply-offline-reg` is used) before editing.

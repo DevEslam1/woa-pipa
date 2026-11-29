@@ -6,6 +6,8 @@
 param(
   [ValidateSet('StageAll', 'DepsOnly', 'CustomOnly', 'CleanupGenpass', 'Dump')]
   [string]$Mode = 'StageAll',
+  [ValidateSet('pipafg', 'kona', 'both')]
+  [string]$BatteryDriver = 'pipafg',
   [ValidateSet(0, 1)]
   [int]$UsbTypecKeepOn = 1,
   [ValidateSet(0, 1)]
@@ -479,14 +481,16 @@ function Set-CrashControlOffline {
   Invoke-RegAddDword $cc 'DisplayParameters' 1
 }
 
-function Set-TypecBatteryRegistryOffline([int]$TypecKeepOnVal, [int]$FastChargeVal) {
+function Set-TypecBatteryRegistryOffline([int]$TypecKeepOnVal, [int]$FastChargeVal, [string]$BattDriver = 'pipafg') {
+  $disableBattChild = if ($BattDriver -eq 'kona') { 1 } else { 0 }
   Invoke-RegAddDword 'HKLM\PIPA_SYS\ControlSet001\Control\USB' 'OsDefaultRoleSwitchMode' 1
   foreach ($svc in @('qcpep', 'qcpep_8480')) {
     Invoke-RegAddDword "HKLM\PIPA_SYS\ControlSet001\Services\$svc\Parameters" 'UsbTypecKeepOn' $TypecKeepOnVal
   }
   Invoke-RegAddDword 'HKLM\PIPA_SYS\ControlSet001\Services\pipabatt\Parameters' 'EnableFastChargePump' $FastChargeVal
+  Invoke-RegAddDword 'HKLM\PIPA_SYS\ControlSet001\Services\pipapwr\Parameters' 'DisableBatteryChild' $disableBattChild
 
-  # Also sync any already-enumerated ACPI\PIPA2597 instance Device Parameters (WDF PLUGPLAY_REGKEY_DEVICE)
+  # Also sync any already-enumerated ACPI\PIPA2597 and ACPI\PIPA6390 instance Device Parameters (WDF PLUGPLAY_REGKEY_DEVICE)
   [PipaTypecReg]::Priv('SeRestorePrivilege')
   [PipaTypecReg]::Priv('SeBackupPrivilege')
   $acpiRoot = 'PIPA_SYS\ControlSet001\Enum\ACPI'
@@ -499,7 +503,16 @@ function Set-TypecBatteryRegistryOffline([int]$TypecKeepOnVal, [int]$FastChargeV
       }
     }
   }
-  Write-Host "Configured offline defaults: UsbTypecKeepOn=$TypecKeepOnVal, EnableFastChargePump=$FastChargeVal" -ForegroundColor Cyan
+  foreach ($dk in (Get-MatchedAcpiKeys $acpiRoot 'PIPA6390')) {
+    foreach ($inst in ([PipaTypecReg]::GetSubKeys("$acpiRoot\$dk"))) {
+      $dp = "$acpiRoot\$dk\$inst\Device Parameters"
+      $rc = [PipaTypecReg]::CreateSetDword($dp, 'DisableBatteryChild', $disableBattChild)
+      if ($rc -eq 0) {
+        Write-Host "Set $dp\DisableBatteryChild=$disableBattChild" -ForegroundColor Green
+      }
+    }
+  }
+  Write-Host "Configured offline defaults: BatteryDriver=$BattDriver (DisableBatteryChild=$disableBattChild), UsbTypecKeepOn=$TypecKeepOnVal, EnableFastChargePump=$FastChargeVal" -ForegroundColor Cyan
 }
 
 function Invoke-DismAddDriver([string]$ImageRoot, [string]$TargetPath, [string]$Label) {
@@ -547,11 +560,14 @@ function Install-DumpTypecBatteryCmd([string]$WinDriveLetter) {
     'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM252D" /s >> C:\woa_pipa_check\reg_typec_enum.txt 2>&1',
     'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM257F" /s >> C:\woa_pipa_check\reg_typec_enum.txt 2>&1',
     'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\QCOM2597" /s >> C:\woa_pipa_check\reg_typec_enum.txt 2>&1',
-    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters" /s > C:\woa_pipa_check\reg_services.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\PIPA\PM8150B_BATT" /s > C:\woa_pipa_check\reg_services.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters" /s >> C:\woa_pipa_check\reg_services.txt 2>&1',
     'reg query "HKLM\SYSTEM\CurrentControlSet\Services\pipausbc" /s >> C:\woa_pipa_check\reg_services.txt 2>&1',
     'reg query "HKLM\SYSTEM\CurrentControlSet\Services\pipabatt" /s >> C:\woa_pipa_check\reg_services.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\pipafg" /s >> C:\woa_pipa_check\reg_services.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\pipapwr" /s >> C:\woa_pipa_check\reg_services.txt 2>&1',
     'echo --- Driver Service States & KMDF / Kernel-PnP Logs ---',
-    '(for %%S in (qcpep_8480 qci2c qcgpio qcadc qcpmictcc qcusbctcpm qcbattmngr qcbattminiclass qcfgbcl pipausbc pipabatt) do @sc query %%S) > C:\woa_pipa_check\services_status.txt 2>&1',
+    '(for %%S in (qcpep_8480 qci2c qcgpio qcadc qcpmictcc qcusbctcpm qcbattmngr qcbattminiclass qcfgbcl pipausbc pipabatt pipafg pipapwr) do @sc query %%S) > C:\woa_pipa_check\services_status.txt 2>&1',
     'wevtutil qe System /q:"*[System[Provider[@Name=''Microsoft-Windows-Kernel-PnP''] and (Level=1 or Level=2 or Level=3)]]" /c:50 /f:text > C:\woa_pipa_check\kmdf_pnp_events.txt 2>&1',
     'wevtutil qe System /q:"*[System[Provider[@Name=''Microsoft-Windows-DriverFrameworks-KernelMode'']]]" /c:50 /f:text >> C:\woa_pipa_check\kmdf_pnp_events.txt 2>&1',
     'dir /b C:\Windows\System32\LogFiles\WDF > C:\woa_pipa_check\wdf_logs.txt 2>&1',
@@ -648,6 +664,22 @@ try {
     $infList = @(Get-Content $batchFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
     if ($infList.Count -eq 0) { Fail 'batch_typec_battery.txt is empty' }
 
+    $konaDupBatteryInfs = @('qcbattmngr8250.inf', 'qcbattminiclass8250.inf')
+    if ($BatteryDriver -eq 'pipafg') {
+      $filteredInfList = @()
+      foreach ($rel in $infList) {
+        $leaf = [System.IO.Path]::GetFileName($rel).ToLowerInvariant()
+        if ($leaf -in $konaDupBatteryInfs) {
+          Write-Host "Skipping Kona battery INF ($rel) because -BatteryDriver is 'pipafg' (prevents duplicate Windows batteries)." -ForegroundColor DarkGray
+          continue
+        }
+        $filteredInfList += $rel
+      }
+      $infList = $filteredInfList
+    } elseif ($BatteryDriver -eq 'both') {
+      Write-Host "WARNING: -BatteryDriver both stages both pipafg and Kona qcbattmngr/qcbattminiclass; Windows may report two battery devices." -ForegroundColor Yellow
+    }
+
     $konaRoot = Find-KonaBspRoot
     if (-not $konaRoot) {
       Fail 'kona_bsp directory not found (must contain Drivers\ and Extensions\). Pass -KonaBspDir <path>.'
@@ -676,6 +708,9 @@ try {
       @{ Name = 'pipausbc';  Inf = 'pipausbc.inf' },
       @{ Name = 'pipabatt';  Inf = 'pipabatt.inf' }
     )
+    if ($BatteryDriver -in @('pipafg', 'both')) {
+      $ciPackages += @{ Name = 'pipafg'; Inf = 'pipafg.inf' }
+    }
     $resolvedCi = @()
     foreach ($pkg in $ciPackages) {
       $pkgDir = Find-DriverArtifactDir $pkg.Name
@@ -704,7 +739,7 @@ try {
 
     Mount-OfflineHive 'PIPA_SYS' "$cfg\SYSTEM"
     Set-CrashControlOffline
-    Set-TypecBatteryRegistryOffline $UsbTypecKeepOn $EnableFastChargePump
+    Set-TypecBatteryRegistryOffline $UsbTypecKeepOn $EnableFastChargePump $BatteryDriver
     if ($needGenpass) {
       Clear-GenpassMisbindingOffline
     }

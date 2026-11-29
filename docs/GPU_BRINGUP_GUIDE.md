@@ -32,7 +32,7 @@ After pushing or running the CI workflows, download the latest artifacts from su
    - Built with `--pipa-gpu` in `acpi/make_pipa_k.py` to patch `GPU0._CRS` physical bases (`0x03D00000` / `0x03D60000` / `0x03D90000` / `0x0B290000` / `0x0B490000`) and protect touch pins `GPIO 8..11` / `GPIO 36` from PEP `TLMMGPIO` toggling (remapping to `GPIO 66` `sde_te`).
 2. **`pipa-drivers-arm64`** (from `.github/workflows/qcpep8250-arm64.yml`):
    - Contains the CI-built, test-signed ARM64 driver packages:
-     * `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`) — includes SM8250 Adreno KMD bandwidth route BCMs (`ACV`, `MC0`, `SH0`, `CN0` in `bus.c`), internal IOCTL routing (`EvtIoInternalDeviceControl`), `IOCTL_PEP_VENDOR_88882098` `{1, 0}` response, and `GPU0` F-state `FOOTSWITCH`/`CLOCK` bypass during adapter start (`woa-pipa-v2` ports `16a45cd`/`1f560b3`/`c3ca421`/`1976380`).
+     * `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`) — includes SM8250 Adreno KMD bandwidth route BCMs (`ACV`, `MC0`, `SH0`, `CN0` in `bus.c`), internal IOCTL routing (`EvtIoInternalDeviceControl`), `IOCTL_PEP_VENDOR_88882098` `{1, 0}` response, and `GPU0` F-state `FOOTSWITCH`/`CLOCK` bypass gated on `GpuDisplayKeepOn` (`1` = keep GPU/MDSS transitions blocked during adapter start; `0` = let PEP manage `GPU0` normally in Stage 5b).
      * `ktz8866/` (`ktz8866.sys`, `ktz8866.inf`, `ktz8866.cat`)
      * `nt36532spi/`, `pipapwr/`, `pipabt/`, `pipausbc/`, `pipabatt/`, `pipafg/`
      * `pipagpu/` (`pipagpu.sys`, standalone signed boot-start WDM helper ported from `woa-pipa-v2`: powers Adreno CX domain, CX branch clocks, 200 MHz GMU clock, sets `FAL10` veto + `GMU_GENERAL_7=1`, and runs SCM `PAS_INIT_IMAGE`/`PAS_MEM_SETUP` to stage `a650_zap.{mdt,b00..b02}` from `System32\drivers\`).
@@ -188,7 +188,7 @@ Once Stage 5a display output is stable:
      ```bat
      scripts\windows\RUN_PHASE11_STAGE4_GPU.bat -DisplayKeepOn 0
      ```
-   - Boot with `fastboot boot Mu-pipa-RELEASE.img` and confirm `qcpep` manages `mdss_core_gdsc` and `disp_cc_mdss_*` clocks cleanly without black screens or hangs.
+   - Boot with `fastboot boot Mu-pipa-RELEASE.img` and confirm `qcpep` manages `mdss_core_gdsc`, `disp_cc_mdss_*`, and `GPU0` F-state `FOOTSWITCH`/`CLOCK` transitions cleanly (since `GpuDisplayKeepOn=0` disables both the display clock lock and the `GPU0` bypass in `hw_backend_core.c`) without black screens or hangs.
 2. **Test Refresh Rates (`60 / 120 / 144 Hz`)**:
    - Open Windows **Settings -> System -> Display -> Advanced display**.
    - Switch between `60 Hz`, `120 Hz`, and `144 Hz` and check for image stability without flicker or corruption (DSC Dual-DSI).

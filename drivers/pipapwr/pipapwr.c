@@ -651,7 +651,7 @@ typedef struct _FDO_CTX {
     WDFSPINLOCK txLock;    /* spinlock: the WAKE_ACK is sent straight from the RX DPC */
     BTHX_CAPABILITIES caps;
     ULONG cntTx, cntEvt, cntAcl, cntSco, isrCount, ioctlLogged, polls, rawLogged;
-    BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep;
+    BOOLEAN verboseStats, keepControllerAwake, leaveNvmDeepSleep, disableBatteryChild;
     volatile BOOLEAN ibsAwake; ULONG ibsWakeInd, ibsSleepInd, ibsWakeTimeout;
     KEVENT wakeAck;
     WDFSPINLOCK parseLock;
@@ -984,16 +984,18 @@ static NTSTATUS AddSimpleChild(PFDO_CTX c, PCWSTR hwidS, PCWSTR instS, PCWSTR te
 
 static VOID LoadTunables(PFDO_CTX c)
 {
-    WDFKEY k;
+    WDFKEY k, pk;
     const struct { PCWSTR name; PBOOLEAN dst; } opts[] = {
         { L"VerboseStats",        &c->verboseStats },
         { L"KeepControllerAwake", &c->keepControllerAwake },
         { L"LeaveNvmDeepSleep",   &c->leaveNvmDeepSleep },
+        { L"DisableBatteryChild", &c->disableBatteryChild },
     };
     ULONG i;
     c->verboseStats = FALSE;
     c->keepControllerAwake = TRUE;
     c->leaveNvmDeepSleep = FALSE;
+    c->disableBatteryChild = FALSE;
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(c->dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
         for (i = 0; i < RTL_NUMBER_OF(opts); i++) {
             UNICODE_STRING u; ULONG val = 0;
@@ -1002,8 +1004,14 @@ static VOID LoadTunables(PFDO_CTX c)
         }
         WdfRegistryClose(k);
     }
-    LOG("bt: tunables VerboseStats=%u KeepControllerAwake=%u LeaveNvmDeepSleep=%u",
-        (ULONG)c->verboseStats, (ULONG)c->keepControllerAwake, (ULONG)c->leaveNvmDeepSleep);
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(c->dev), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &pk))) {
+        UNICODE_STRING u; ULONG val = 0;
+        RtlInitUnicodeString(&u, L"DisableBatteryChild");
+        if (NT_SUCCESS(WdfRegistryQueryULong(pk, &u, &val)) && val != 0) c->disableBatteryChild = TRUE;
+        WdfRegistryClose(pk);
+    }
+    LOG("bt: tunables VerboseStats=%u KeepControllerAwake=%u LeaveNvmDeepSleep=%u DisableBatteryChild=%u",
+        (ULONG)c->verboseStats, (ULONG)c->keepControllerAwake, (ULONG)c->leaveNvmDeepSleep, (ULONG)c->disableBatteryChild);
 }
 
 static VOID GetBdAddr(PFDO_CTX c)
@@ -1166,9 +1174,13 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     SpmiProbe();
     { static BOOLEAN once; if (!once) { once = TRUE; GpuProbe(); } }
     if (!c->battAdded) {
-        NTSTATUS bst = AddSimpleChild(c, L"PIPA\\PM8150B_BATT", L"01", L"pipa Battery");
-        c->battAdded = NT_SUCCESS(bst);
-        LOG("battery child PDO st=%08X (kdquick)", bst);
+        if (c->disableBatteryChild) {
+            LOG("battery child PDO skipped (DisableBatteryChild=1)");
+        } else {
+            NTSTATUS bst = AddSimpleChild(c, L"PIPA\\PM8150B_BATT", L"01", L"pipa Battery");
+            c->battAdded = NT_SUCCESS(bst);
+            LOG("battery child PDO st=%08X (kdquick)", bst);
+        }
     }
     {   /* uart6's interrupt gets connected right after this callback: clock SE6 and mask it first */
         PUCHAR g = MapPhys(GCC_VOTE_PAGE, 0x1000), se;

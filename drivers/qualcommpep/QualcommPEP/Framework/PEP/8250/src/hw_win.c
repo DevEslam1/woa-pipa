@@ -5271,6 +5271,8 @@ static NTSTATUS hw_backend_win_attach_locked(_In_ WDFDEVICE dev)
 
     io.self_test_pmic_number = 5u;
     io.self_test_gpio = 5u;
+    io.gpu_display_keep_on = (uint8_t)(owners ? (owners->gpu_display_keep_on ? 1u : 0u)
+                                              : (registry_query_u_long(L"GpuDisplayKeepOn", 1u) != 0u));
 
     epoch =
         ((uint64_t)0x99u << 56) | (uint64_t)(ULONG)InterlockedIncrement(&g_win_backend_generation);

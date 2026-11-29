@@ -38,6 +38,7 @@ AddReg = Pw_HW
 HKR,,VerboseStats,0x00010001,0
 HKR,,KeepControllerAwake,0x00010001,1
 HKR,,LeaveNvmDeepSleep,0x00010001,0
+HKR,,DisableBatteryChild,0x00010003,0
 
 [Pw_Inst.NT.Services]
 AddService = pipapwr, 0x00000002, Pw_Svc

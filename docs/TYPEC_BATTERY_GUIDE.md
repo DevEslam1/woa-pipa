@@ -8,8 +8,8 @@ This guide explains how to deploy, configure, and test the **battery subsystem (
 
 | Component | Bus / Physical Base | ACPI `_HID` | Driver | Role |
 |---|---|---|---|---|
-| **PMIC Battery & Fuel Gauge (Kona BSP)** | SPMI / PM8150B | `ACPI\QCOM2531` (`PMBT`), `ACPI\QCOM252D` (`PMBM`), `ACPI\QCOM257F` (`BCL1`), `ACPI\QCOM2512` (`ADC1..3`) | `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250` + `qcfgbclext8250`, `qcadc8250` | Reports charge %, voltage, current, and temperature via `Win32_Battery` and Windows taskbar (`8840 mAh`, `34300 mWh`, `3.40–4.37 V`) |
-| **Native PM8150B Fuel Gauge (Alternative / Standalone)** | SPMI Arbiter v5 EE0 (`0x0C440000` / `0x0E600000`, SID 2 `@0x4000`/`@0x1000`) | `PIPA\PM8150B_BATT` (child PDO of `pipapwr`) | `pipafg.sys` (`drivers/pipafg/`) | Standalone `battc.sys` miniclass ported from `woa-pipa-v2` (reports live SoC, voltage, rate, temperature directly over SPMI without Kona `qcbattmngr`); **avoid enabling both `pipafg` and `qcbattmngr` together** if you do not want two battery icons |
+| **Native PM8150B Fuel Gauge (Default)** | SPMI Arbiter v5 EE0 (`0x0C440000` / `0x0E600000`, SID 2 `@0x4000`/`@0x1000`) | `PIPA\PM8150B_BATT` (child PDO of `pipapwr`) | `pipafg.sys` (`drivers/pipafg/`) | Standalone `battc.sys` miniclass ported from `woa-pipa-v2` (reports live SoC, voltage, rate, temperature directly over SPMI); **selected by default (`-BatteryDriver pipafg` / `--battery-driver pipafg`)** while Kona `qcbattmngr8250`/`qcbattminiclass8250` are automatically skipped to prevent duplicate battery devices |
+| **PMIC Battery & Fuel Gauge (Kona BSP Alternative)** | SPMI / PM8150B | `ACPI\QCOM2531` (`PMBT`), `ACPI\QCOM252D` (`PMBM`), `ACPI\QCOM257F` (`BCL1`), `ACPI\QCOM2512` (`ADC1..3`) | `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250` + `qcfgbclext8250`, `qcadc8250` | Legacy Kona battery stack; `qcbattmngr8250`/`qcbattminiclass8250` are skipped by default (`pipafg` mode) and enabled only via `--battery-driver kona` / `-BatteryDriver kona` (which sets `pipapwr\DisableBatteryChild=1`), while `qcfgbcl8250` and `qcadc8250` remain active in all modes |
 | **2:1 Fast-Charge Pump** | `i2c16` (`QUP2 SE2 @ 0x00888000`) addr `0x66`, IRQ `GPIO 68` | `ACPI\PIPA2597` (`TI BQ25970` / `Southchip SC8551`) | `pipabatt.sys` (`drivers/pipabatt/`) | Telemetry monitor (`VBUS/IBUS/VBAT/IBAT/VOUT/TDIE`) + OVP/OCP protection; **charge pump disabled by default (`EnableFastChargePump=0`)** |
 | **PMIC Type-C Controller** | SPMI / PM8150B (`LDO2_A 3.1V`) | `ACPI\QCOM2582` (`PTCC`) | `qcpmictcc8250` | Detects USB-C attach/detach, CC1/CC2 orientation, and initial role swap |
 | **USB Type-C Port Manager (UCM-TCPM)** | Bound to `PTCC` & `CFSA` | `ACPI\QCOM257D` (`UCP0`, `_CID QCOMFFE4`) | `qcusbctcpm8250` | Negotiates USB PD (`Sink 5V/3A, 5-9V/5A`, `Source 5V/3A`) and DisplayPort Alt-Mode (`SVID 0xFF01`, `VDO 0x1C46`) |
@@ -46,7 +46,7 @@ This guide explains how to deploy, configure, and test the **battery subsystem (
 
 ## 2. Required Packages from CI & Kona BSP
 
-1. Download the latest `pipa-drivers-arm64` artifact from `.github/workflows/qcpep8250-arm64.yml` (contains all 7 test-signed ARM64 drivers including `qcpep8250/`, `pipausbc/`, `pipabatt/`, and `pipa_test_cert.cer`).
+1. Download the latest `pipa-drivers-arm64` artifact from `.github/workflows/qcpep8250-arm64.yml` (contains all 9 test-signed ARM64 drivers including `qcpep8250/`, `pipapwr/`, `pipausbc/`, `pipabatt/`, `pipafg/`, `pipagpu/`, and `pipa_test_cert.cer`).
 2. Download the latest `pipa-uefi-images` artifact from `.github/workflows/build-uefi.yml` (built with `--pipa-battery --pipa-typec`).
 3. Ensure `kona_bsp\` is located next to `woa-pipa\` (or pass its path via `-KonaBspDir` / `--kona-drivers`).
 
@@ -65,6 +65,7 @@ Or invoke explicitly with paths:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\phase12_typec_battery.ps1 `
   -Mode StageAll `
+  -BatteryDriver pipafg `
   -UsbTypecKeepOn 1 `
   -EnableFastChargePump 0 `
   -KonaBspDir C:\woa\kona_bsp `
@@ -73,9 +74,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\phase12_
 What `-Mode StageAll` performs:
 1. Dynamically locates the tablet 4K-sector UFS disk via `pipa_disk_lib.ps1` (supports **128 / 256 / 512 GB** without hardcoded partition numbers).
 2. Takes a full backup of `Windows\System32\config`.
-3. Injects the 13 drivers listed in `scripts\windows\batch_typec_battery.txt` (`qci2c8250`, `qcadc8250`, `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250`, `qcfgbclext8250`, `qcpmictcc8250`, `qcusbctcpm8250`, `qcursext`, `QcXhciFilter8250`, `qcusbfn8250`, `QcUsbFnSsFilter8250`, `QcUSBAudio8250`).
-4. Imports `pipa_test_cert.cer` into offline `ROOT`, `AuthRoot`, and `TrustedPublisher` certificate stores, and injects `qcpep8250.inf`, `pipausbc.inf`, and `pipabatt.inf`.
-5. Configures `UsbTypecKeepOn=1` (under `qcpep` & `qcpep_8480`), `EnableFastChargePump=0` (under `pipabatt` and any enumerated `ACPI\PIPA2597` instance), `OsDefaultRoleSwitchMode=1`, and `CrashControl`.
+3. Injects the Kona BSP Type-C/ADC/BCL drivers from `scripts\windows\batch_typec_battery.txt` (`qci2c8250`, `qcadc8250`, `qcfgbcl8250`, `qcfgbclext8250`, `qcpmictcc8250`, `qcusbctcpm8250`, `qcursext`, `QcXhciFilter8250`, `qcusbfn8250`, `QcUsbFnSsFilter8250`, `QcUSBAudio8250`) — skipping `qcbattmngr8250.inf` & `qcbattminiclass8250.inf` automatically under the default `-BatteryDriver pipafg` so Windows never shows duplicate battery devices (pass `-BatteryDriver kona` to use Kona `qcbattmngr`/`qcbattminiclass` instead, or `-BatteryDriver both` for A/B debugging).
+4. Imports `pipa_test_cert.cer` into offline `ROOT`, `AuthRoot`, and `TrustedPublisher` certificate stores, and injects `qcpep8250.inf`, `pipausbc.inf`, `pipabatt.inf`, plus `pipafg.inf` (when `-BatteryDriver` is `pipafg` or `both`).
+5. Configures `UsbTypecKeepOn=1` (under `qcpep` & `qcpep_8480`), `EnableFastChargePump=0` (under `pipabatt` and any enumerated `ACPI\PIPA2597` instance), `DisableBatteryChild` (`0` for `pipafg`/`both`, `1` for `kona` under `pipapwr` and any enumerated `ACPI\PIPA6390` instance), `OsDefaultRoleSwitchMode=1`, and `CrashControl`.
 6. **Clears `genpass.inf` / NULL-driver misbinding** on `ACPI\QCOM257D` (`UCP0`) and `ACPI\QCOM250D` (`TLMM`) and sets `ConfigFlags=0x20` so they rebind cleanly to `qcusbctcpm8250.inf` and `qcgpio8250.inf`.
 7. Installs `C:\woa_pipa_check\dump_typec_battery.cmd` and registers it in `Run`.
 
@@ -107,10 +108,11 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
   --kona-drivers /path/to/kona_bsp/Drivers \
   --typec-battery \
+  --battery-driver pipafg \
   --apply-offline-reg \
   --apply
 ```
-> Use `--all` to stage the entire stack (Base + Type-C/Battery + GPU `staged_drivers` when `--staged-dir` is given + Wi-Fi), and `--cleanup-genpass` to force merging `pipa_typec_genpass_cleanup.reg` with `hivexregedit`.
+> Use `--all` to stage the entire stack (Base + Type-C/Battery + GPU `staged_drivers` when `--staged-dir` is given + Wi-Fi), `--battery-driver {pipafg,kona,both}` (default `pipafg`, which stages `pipafg` and skips duplicate Kona `qcbattmngr8250`/`qcbattminiclass8250`; `kona` omits `pipafg` and sets `pipapwr\DisableBatteryChild=1`), and `--cleanup-genpass` to force merging `pipa_typec_genpass_cleanup.reg` with `hivexregedit`.
 
 ---
 
@@ -147,8 +149,9 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
 
 Run `C:\woa_pipa_check\dump_typec_battery.cmd` as Administrator (or inspect auto-run output):
 1. **Battery (`win32_battery.txt` & `pnp_battery.txt`)**:
-   - Taskbar battery icon and `Win32_Battery` show live percentage and charge/discharge state.
-   - `QCOM2531` (`qcbattmngr`), `QCOM252D` (`qcbattminiclass`), `QCOM257F` (`qcfgbcl`), `QCOM2512` (`qcADC`) report `Started`.
+   - Taskbar battery icon and `Win32_Battery` show a single live battery device with percentage and charge/discharge state.
+   - Default `pipafg` mode: `PIPA\PM8150B_BATT` (`pipafg.sys`) reports `Started` with `qcfgbcl` (`QCOM257F`) and `qcADC` (`QCOM2512`), without duplicate `qcbattmngr`/`qcbattminiclass`.
+   - Alternative `kona` mode (`-BatteryDriver kona` / `--battery-driver kona`): `QCOM2531` (`qcbattmngr`), `QCOM252D` (`qcbattminiclass`), `QCOM257F` (`qcfgbcl`), and `QCOM2512` (`qcADC`) report `Started`, with `pipapwr\DisableBatteryChild=1`.
 2. **Charge Pump Monitor (`reg_pipabatt.txt`)**:
    - `pipabatt` detects `BQ25970` (`0x08`) or `SC8551` (`0x02`/`0x01`) at `i2c16:0x66`, reporting `BattVbusMv`, `BattVbatMv`, `BattDieTempCx10` with `ChgPumpEnabled = 0` and `ChgFaultFlags = 0`.
 3. **Type-C, OTG & DP Alt-Mode (`reg_pipausbc.txt` & `pnp_usbdevice.txt`)**:
