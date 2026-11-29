@@ -41,6 +41,7 @@ static KEVENT g_StopEvent;
 static PIPAGPU_STATUS g_Status;
 static PDEVICE_OBJECT g_DeviceObject = NULL;
 static BOOLEAN g_SymlinkCreated = FALSE;
+static BOOLEAN g_CxEnabled = FALSE;
 static PVOID g_ZapThreadObj = NULL;
 static PVOID g_SmcMem = NULL;
 
@@ -593,10 +594,11 @@ static VOID ZapProbeThread(PVOID ctx)
     LONG64 s;
     ULONG scmPasSupported = 0;
     ULONG zapMdtStatus = PIPAGPU_STATUS_NOT_RUN;
+    ULONG zapMdtSize = 0;
     ULONG zapInitStatus = PIPAGPU_STATUS_NOT_RUN;
     ULONG zapMemSetupStatus = PIPAGPU_STATUS_NOT_RUN;
     ULONG zapSegmentsLoaded = 0;
-    PIPAGPU_REG_ENTRY regEntries[5];
+    PIPAGPU_REG_ENTRY regEntries[6];
 
     UNREFERENCED_PARAMETER(ctx);
 
@@ -642,7 +644,17 @@ static VOID ZapProbeThread(PVOID ctx)
         }
     }
     zapMdtStatus = (ULONG)st;
+    zapMdtSize = NT_SUCCESS(st) ? mlen : 0u;
     LOG("zap: a650_zap.mdt st=%08lX len=%lu (after %lu s)", (ULONG)st, mlen, i);
+
+    KeWaitForSingleObject(&g_StatusMutex, Executive, KernelMode, FALSE, NULL);
+    g_Status.ZapMdtStatus = zapMdtStatus;
+    g_Status.ZapMdtSize = zapMdtSize;
+    KeReleaseMutex(&g_StatusMutex, FALSE);
+    regEntries[0].Name = L"ZapMdtStatus"; regEntries[0].Value = zapMdtStatus;
+    regEntries[1].Name = L"ZapMdtSize";   regEntries[1].Value = zapMdtSize;
+    WriteStatusDwords(regEntries, 2);
+
     if (!NT_SUCCESS(st)) {
         goto out;
     }
@@ -675,6 +687,7 @@ out:
     KeWaitForSingleObject(&g_StatusMutex, Executive, KernelMode, FALSE, NULL);
     g_Status.ScmPasSupported = scmPasSupported;
     g_Status.ZapMdtStatus = zapMdtStatus;
+    g_Status.ZapMdtSize = zapMdtSize;
     g_Status.ZapInitStatus = zapInitStatus;
     g_Status.ZapMemSetupStatus = zapMemSetupStatus;
     g_Status.ZapSegmentsLoaded = zapSegmentsLoaded;
@@ -682,9 +695,10 @@ out:
 
     regEntries[0].Name = L"ScmPasSupported";   regEntries[0].Value = scmPasSupported;
     regEntries[1].Name = L"ZapMdtStatus";      regEntries[1].Value = zapMdtStatus;
-    regEntries[2].Name = L"ZapInitStatus";     regEntries[2].Value = zapInitStatus;
-    regEntries[3].Name = L"ZapMemSetupStatus"; regEntries[3].Value = zapMemSetupStatus;
-    regEntries[4].Name = L"ZapSegmentsLoaded"; regEntries[4].Value = zapSegmentsLoaded;
+    regEntries[2].Name = L"ZapMdtSize";        regEntries[2].Value = zapMdtSize;
+    regEntries[3].Name = L"ZapInitStatus";     regEntries[3].Value = zapInitStatus;
+    regEntries[4].Name = L"ZapMemSetupStatus"; regEntries[4].Value = zapMemSetupStatus;
+    regEntries[5].Name = L"ZapSegmentsLoaded"; regEntries[5].Value = zapSegmentsLoaded;
     WriteStatusDwords(regEntries, RTL_NUMBER_OF(regEntries));
 
     if (meta) {
@@ -722,7 +736,7 @@ static NTSTATUS PipaGpuDeviceControl(PDEVICE_OBJECT dev, PIRP irp)
 
     switch (code) {
     case IOCTL_PIPAGPU_GET_STATUS:
-        if (KeGetCurrentIrql() > APC_LEVEL) {
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
             st = STATUS_INVALID_DEVICE_STATE;
             break;
         }
@@ -732,9 +746,63 @@ static NTSTATUS PipaGpuDeviceControl(PDEVICE_OBJECT dev, PIRP irp)
         }
         {
             PIPAGPU_STATUS snap;
+            PIPAGPU_REG_ENTRY liveEntries[6];
+            ULONG liveCount = 0;
+            ULONG liveCxGdscr = 0, liveGxGdscr = 0, liveCxHwCtrl = 0;
+            ULONG liveFalIntf = 0, liveFalNextIntf = 0, liveGmuGen7 = 0;
+            BOOLEAN gotGpucc = FALSE, gotGmuCx = FALSE;
+            PUCHAR gpuccLive, gmuCxLive;
+
+            /* Live readback of GPUCC and (when CX is powered) GMU-CX registers; never touch 0x03D00000 here */
+            gpuccLive = Map(0x03D90000ull, 0x2000);
+            if (gpuccLive) {
+                liveCxGdscr = R(gpuccLive, 0x106C);
+                liveGxGdscr = R(gpuccLive, 0x100C);
+                liveCxHwCtrl = R(gpuccLive, 0x1540);
+                MmUnmapIoSpace(gpuccLive, 0x2000);
+                gotGpucc = TRUE;
+            } else {
+                LOG("get_status: live gpucc map failed");
+            }
+
+            if (g_CxEnabled && gotGpucc &&
+                (((liveCxGdscr & 0x80000000u) != 0u) || ((liveCxHwCtrl & 0x80000000u) != 0u))) {
+                gmuCxLive = Map(0x03D7E000ull, 0x1000);
+                if (gmuCxLive) {
+                    liveFalIntf = R(gmuCxLive, 0x3C0);
+                    liveFalNextIntf = R(gmuCxLive, 0x3C4);
+                    liveGmuGen7 = R(gmuCxLive, 0x730);
+                    MmUnmapIoSpace(gmuCxLive, 0x1000);
+                    gotGmuCx = TRUE;
+                } else {
+                    LOG("get_status: live gmu-cx map failed");
+                }
+            }
+
             KeWaitForSingleObject(&g_StatusMutex, Executive, KernelMode, FALSE, NULL);
+            if (gotGpucc) {
+                g_Status.CxGdscrAfter = liveCxGdscr;
+                g_Status.GxGdscr = liveGxGdscr;
+                g_Status.CxHwCtrl = liveCxHwCtrl;
+                liveEntries[liveCount].Name = L"CxGdscrAfter"; liveEntries[liveCount].Value = liveCxGdscr; liveCount++;
+                liveEntries[liveCount].Name = L"GxGdscr";      liveEntries[liveCount].Value = liveGxGdscr; liveCount++;
+                liveEntries[liveCount].Name = L"CxHwCtrl";     liveEntries[liveCount].Value = liveCxHwCtrl; liveCount++;
+            }
+            if (gotGmuCx) {
+                g_Status.FalIntf = liveFalIntf;
+                g_Status.FalNextIntf = liveFalNextIntf;
+                g_Status.GmuGeneral7 = liveGmuGen7;
+                liveEntries[liveCount].Name = L"FalIntf";     liveEntries[liveCount].Value = liveFalIntf; liveCount++;
+                liveEntries[liveCount].Name = L"FalNextIntf"; liveEntries[liveCount].Value = liveFalNextIntf; liveCount++;
+                liveEntries[liveCount].Name = L"GmuGeneral7"; liveEntries[liveCount].Value = liveGmuGen7; liveCount++;
+            }
             snap = g_Status;
             KeReleaseMutex(&g_StatusMutex, FALSE);
+
+            if (liveCount > 0) {
+                WriteStatusDwords(liveEntries, liveCount);
+            }
+
             RtlCopyMemory(sysBuf, &snap, sizeof(snap));
             info = sizeof(snap);
             st = STATUS_SUCCESS;
@@ -872,6 +940,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     ULONG gxGdscr = 0;
     ULONG falIntf = 0, falNextIntf = 0, gmuGen7 = 0;
 
+    g_CxEnabled = FALSE;
     KeInitializeMutex(&g_StatusMutex, 0);
     KeInitializeMutex(&g_ScmMutex, 0);
     KeInitializeMutex(&g_RegMutex, 0);
@@ -937,6 +1006,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     Set(gpucc, 0x1088, 1);                         /* gpu_cc_cx_apb_clk */
     Set(gpucc, 0x108C, 1);                         /* gpu_cc_cx_snoc_dvm_clk */
     Set(gpucc, 0x1004, 1);                         /* gpu_cc_cxo_aon_clk */
+    g_CxEnabled = TRUE;
     LOG("CX branches: crc_ahb=%08X cx_apb=%08X cx_snoc_dvm=%08X cxo_aon=%08X",
         R(gpucc, 0x107C), R(gpucc, 0x1088), R(gpucc, 0x108C), R(gpucc, 0x1004));
 
@@ -1028,7 +1098,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
             LOG("probe: GMU +0=%08X +4=%08X", R(gmu, 0), R(gmu, 4));
             MmUnmapIoSpace(gmu, 0x1000);
         }
-        gpu = (forceGxOn != 0) ? Map(0x03D00000ull, 0x1000) : NULL;   /* GX off: GPU core regs would hang */
+        gpu = (forceGxOn != 0 && (gxGdscr & 0x80000000u) != 0u) ? Map(0x03D00000ull, 0x1000) : NULL;   /* GX off: GPU core regs would hang */
         if (gpu) {
             LOG("probe: GPU core 0x3D00000 read...");
             LOG("probe: GPU +0=%08X +4=%08X", R(gpu, 0), R(gpu, 4));

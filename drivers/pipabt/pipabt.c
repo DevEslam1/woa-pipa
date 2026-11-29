@@ -150,27 +150,60 @@ NTSTATUS BtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN QueryEnableLegacyBtProbe(WDFDEVICE dev)
+{
+    WDFKEY k;
+    UNICODE_STRING name;
+    ULONG val;
+    BOOLEAN enable = FALSE;
+
+    RtlInitUnicodeString(&name, L"EnableLegacyBtProbe");
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(dev, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        val = 0;
+        if (NT_SUCCESS(WdfRegistryQueryULong(k, &name, &val)) && val != 0) enable = TRUE;
+        WdfRegistryClose(k);
+    }
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(dev), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
+        val = 0;
+        if (NT_SUCCESS(WdfRegistryQueryULong(k, &name, &val)) && val != 0) enable = TRUE;
+        WdfRegistryClose(k);
+    }
+    return enable;
+}
+
 NTSTATUS BtD0(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 {
     static const UCHAR reset[] = { 0x01, 0x03, 0x0C, 0x00 };
     static const UCHAR ver[] = { 0x01, 0x00, 0xFC, 0x01, 0x19 };
-    PDEV_CTX c = GetCtx(dev); UCHAR rx[128]; ULONG n, status = 0;
+    PDEV_CTX c = GetCtx(dev);
+    UCHAR rx[128];
+    ULONG n, status = 0;
+    BOOLEAN enableLegacyProbe;
     UNREFERENCED_PARAMETER(prev);
-    Config(c, 115200, TRUE);
-    BtEn(0); Sleep(100); BtEn(1); Sleep(300);   /* QCA6390 boot: ~100 ms after BT_EN */
-    n = Xfer(c, reset, sizeof(reset), rx, sizeof(rx), "hci_reset");
-    Save(dev, L"BtRxReset", rx, n, REG_BINARY);
-    if (n) status |= 1;
-    if (n == 0) {   /* retry without flow control in case CTS never asserts */
-        Config(c, 115200, FALSE);
-        n = Xfer(c, reset, sizeof(reset), rx, sizeof(rx), "hci_reset_noflow");
-        Save(dev, L"BtRxResetNoFlow", rx, n, REG_BINARY);
-        if (n) status |= 2;
+
+    enableLegacyProbe = QueryEnableLegacyBtProbe(dev);
+    if (!enableLegacyProbe) {
+        LOG("legacy BT probe disabled (pipapwr owns QCA6390 BT)");
+        return STATUS_SUCCESS;
     }
-    n = Xfer(c, ver, sizeof(ver), rx, sizeof(rx), "qca_version");
-    Save(dev, L"BtRxVer", rx, n, REG_BINARY);
-    if (n) status |= 4;
-    Save(dev, L"BtStatus", &status, sizeof(status), REG_DWORD);
-    LOG("probe done status=0x%lx", status);
+
+    if (enableLegacyProbe) {
+        Config(c, 115200, TRUE);
+        BtEn(0); Sleep(100); BtEn(1); Sleep(300);   /* QCA6390 boot: ~100 ms after BT_EN */
+        n = Xfer(c, reset, sizeof(reset), rx, sizeof(rx), "hci_reset");
+        Save(dev, L"BtRxReset", rx, n, REG_BINARY);
+        if (n) status |= 1;
+        if (n == 0) {   /* retry without flow control in case CTS never asserts */
+            Config(c, 115200, FALSE);
+            n = Xfer(c, reset, sizeof(reset), rx, sizeof(rx), "hci_reset_noflow");
+            Save(dev, L"BtRxResetNoFlow", rx, n, REG_BINARY);
+            if (n) status |= 2;
+        }
+        n = Xfer(c, ver, sizeof(ver), rx, sizeof(rx), "qca_version");
+        Save(dev, L"BtRxVer", rx, n, REG_BINARY);
+        if (n) status |= 4;
+        Save(dev, L"BtStatus", &status, sizeof(status), REG_DWORD);
+        LOG("probe done status=0x%lx", status);
+    }
     return STATUS_SUCCESS;   /* never fail start: this is a probe */
 }

@@ -8,10 +8,16 @@
  * - Reads and logs chip registers at D0 (DbgPrint + device registry key "Ktz*").
  *   Does NOT re-initialize LCD bias rails (reg 0x09); UEFI already enabled them and
  *   keeping bias untouched avoids glitching Novatek NT36532 in-cell touch on screen off/wake.
+ * - Configures smooth dimming ramp bits in BL_CFG2 (reg 0x03) on D0 entry (preserving lower
+ *   control bits and bit 7) via optional REG_DWORD RampStepMs (default 512 ms -> code 9).
+ * - Optional REG_DWORD GammaCurve (default 1) applies a perceptual quadratic curve over
+ *   logical 1..2047 -> hardware DAC 1..2047 while preserving 0=off and 2047=max.
+ * - Uses 500 ms synchronous SPB I2C timeouts so an I2C stall never wedges power callbacks.
  * - Subscribes to GUID_CONSOLE_DISPLAY_STATE via PoRegisterPowerSettingCallback:
  *   PowerMonitorOff (0): saves active brightness, zeroes 0x04/0x05 and clears BL_EN (bit 6 of 0x08).
  *   PowerMonitorOn  (1): restores saved active brightness (1..2047, default 1009 from registry).
  *   PowerMonitorDim (2): dims to min(active, max(64, active / 4)).
+ * - Implements EvtDeviceD0Exit to cleanly switch backlight off on suspend/D3 (keeping 0x09 untouched).
  * - Exposes \DosDevices\PipaBacklight and GUID_DEVINTERFACE_PIPA_BACKLIGHT for runtime
  *   buffered IOCTL brightness query/set/registry-reload synchronized with WDFWAITLOCK.
  */
@@ -23,22 +29,31 @@
 #include <reshub.h>
 #include "ktz8866_ioctl.h"
 
-#define KTZ_DEVICE_ID       0x01u
-#define KTZ_BL_CFG1         0x02u
-#define KTZ_BL_CFG2         0x03u
-#define KTZ_BRT_LSB         0x04u
-#define KTZ_BRT_MSB         0x05u
-#define KTZ_BL_EN           0x08u
-#define KTZ_BIAS_CFG1       0x09u
-#define KTZ_FLAG            0x0Fu
+#define KTZ_DEVICE_ID           0x01u
+#define KTZ_BL_CFG1             0x02u
+#define KTZ_BL_CFG2             0x03u
+#define KTZ_BRT_LSB             0x04u
+#define KTZ_BRT_MSB             0x05u
+#define KTZ_BL_EN               0x08u
+#define KTZ_BIAS_CFG1           0x09u
+#define KTZ_FLAG                0x0Fu
 
-#define KTZ_BL_EN_BIT       ((UCHAR)0x40u) /* bit 6 of reg 0x08: master BL boost/sink enable */
-#define KTZ_BL_SINKS_MASK   ((UCHAR)0x3Fu) /* bits [5:0] of reg 0x08: LED current sinks */
-#define KTZ_DEFAULT_SINKS   ((UCHAR)0x1Fu) /* 5 LED sinks enabled on pipa */
+#define KTZ_BL_CFG2_RSVD_BIT    ((UCHAR)0x80u) /* bit 7 of reg 0x03 must remain 1 */
+#define KTZ_BL_CFG2_RAMP_MASK   ((UCHAR)0x78u) /* bits [6:3] of reg 0x03: LED current ramp */
+#define KTZ_BL_CFG2_LOWER_MASK  ((UCHAR)0x07u) /* bits [2:0] of reg 0x03: PWM hysteresis */
+#define KTZ_BL_CFG2_RAMP_SHIFT  3u
+#define KTZ_BL_CFG2_RAMP_MAX    15u
 
-#define KTZ_MAX_BRT         KTZ8866_MAX_BRIGHTNESS
-#define KTZ_DEFAULT_BRT     KTZ8866_DEFAULT_BRIGHTNESS
-#define KTZ_DIM_MIN_BRT     64u
+#define KTZ_BL_EN_BIT           ((UCHAR)0x40u) /* bit 6 of reg 0x08: master BL boost/sink enable */
+#define KTZ_BL_SINKS_MASK       ((UCHAR)0x3Fu) /* bits [5:0] of reg 0x08: LED current sinks */
+#define KTZ_DEFAULT_SINKS       ((UCHAR)0x1Fu) /* 5 LED sinks enabled on pipa */
+
+#define KTZ_MAX_BRT             KTZ8866_MAX_BRIGHTNESS
+#define KTZ_DEFAULT_BRT         KTZ8866_DEFAULT_BRIGHTNESS
+#define KTZ_DIM_MIN_BRT         64u
+#define KTZ_SPB_TIMEOUT_MS      500
+#define KTZ_DEFAULT_GAMMA_CURVE 1u
+#define KTZ_DEFAULT_RAMP_MS     512u
 
 #define LOG(fmt, ...) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "ktz8866: " fmt "\n", __VA_ARGS__)
 
@@ -58,10 +73,13 @@ typedef struct _DEV_CTX {
     ULONG activeBrightness;
     ULONG currentBrightness;
     ULONG displayState;
+    ULONG rampStepMs;
+    UCHAR rampCode;
     UCHAR blSinks;
     BOOLEAN blSinksKnown;
     BOOLEAN hwReady;
     BOOLEAN userBlanked;
+    BOOLEAN gammaCurve;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
 
@@ -71,6 +89,7 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP KtzDeviceCleanup;
 EVT_WDF_DEVICE_PREPARE_HARDWARE KtzPrepare;
 EVT_WDF_DEVICE_RELEASE_HARDWARE KtzRelease;
 EVT_WDF_DEVICE_D0_ENTRY KtzD0Entry;
+EVT_WDF_DEVICE_D0_EXIT KtzD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL KtzEvtIoDeviceControl;
 POWER_SETTING_CALLBACK KtzPowerSettingCallback;
 
@@ -84,9 +103,13 @@ static NTSTATUS KtzRead(_In_ PDEV_CTX c, _In_ UCHAR reg, _Out_ UCHAR *val)
 {
     SEQ2 s;
     WDF_MEMORY_DESCRIPTOR in;
+    WDF_REQUEST_SEND_OPTIONS opt;
     ULONG_PTR got = 0;
 
     *val = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     if (!c->hwReady || !c->spb) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -96,7 +119,9 @@ static NTSTATUS KtzRead(_In_ PDEV_CTX c, _In_ UCHAR reg, _Out_ UCHAR *val)
     s.list.Transfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionToDevice, 0, &reg, 1);
     s.list.Transfers[1] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionFromDevice, 0, val, 1);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in, &s, sizeof(s));
-    return WdfIoTargetSendIoctlSynchronously(c->spb, NULL, IOCTL_SPB_EXECUTE_SEQUENCE, &in, NULL, NULL, &got);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    opt.Timeout = WDF_REL_TIMEOUT_IN_MS(KTZ_SPB_TIMEOUT_MS);
+    return WdfIoTargetSendIoctlSynchronously(c->spb, NULL, IOCTL_SPB_EXECUTE_SEQUENCE, &in, NULL, &opt, &got);
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -104,8 +129,12 @@ static NTSTATUS KtzWrite(_In_ PDEV_CTX c, _In_ UCHAR reg, _In_ UCHAR val)
 {
     UCHAR b[2];
     WDF_MEMORY_DESCRIPTOR m;
+    WDF_REQUEST_SEND_OPTIONS opt;
     ULONG_PTR n = 0;
 
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     if (!c->hwReady || !c->spb) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -113,7 +142,9 @@ static NTSTATUS KtzWrite(_In_ PDEV_CTX c, _In_ UCHAR reg, _In_ UCHAR val)
     b[0] = reg;
     b[1] = val;
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&m, b, sizeof(b));
-    return WdfIoTargetSendWriteSynchronously(c->spb, NULL, &m, NULL, NULL, &n);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    opt.Timeout = WDF_REL_TIMEOUT_IN_MS(KTZ_SPB_TIMEOUT_MS);
+    return WdfIoTargetSendWriteSynchronously(c->spb, NULL, &m, NULL, &opt, &n);
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -131,19 +162,26 @@ static VOID KtzSaveDword(_In_ WDFDEVICE d, _In_ PCWSTR name, _In_ ULONG v)
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
-static ULONG KtzQueryBrightnessReg(_In_ WDFDEVICE d)
+static ULONG KtzQueryDwordReg(_In_ WDFDEVICE d, _In_ PCWSTR name, _In_ ULONG defVal)
 {
     WDFKEY k;
     UNICODE_STRING n;
-    ULONG want = KTZ_DEFAULT_BRT;
+    ULONG val = defVal;
 
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(d, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &k))) {
-        RtlInitUnicodeString(&n, L"Brightness");
-        if (!NT_SUCCESS(WdfRegistryQueryULong(k, &n, &want))) {
-            want = KTZ_DEFAULT_BRT;
+        RtlInitUnicodeString(&n, name);
+        if (!NT_SUCCESS(WdfRegistryQueryULong(k, &n, &val))) {
+            val = defVal;
         }
         WdfRegistryClose(k);
     }
+    return val;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static ULONG KtzQueryBrightnessReg(_In_ WDFDEVICE d)
+{
+    ULONG want = KtzQueryDwordReg(d, L"Brightness", KTZ_DEFAULT_BRT);
 
     if (want > KTZ_MAX_BRT) {
         want = KTZ_MAX_BRT;
@@ -152,6 +190,63 @@ static ULONG KtzQueryBrightnessReg(_In_ WDFDEVICE d)
         want = 1; /* never blank the panel from registry startup */
     }
     return want;
+}
+
+static UCHAR KtzRampMsToCode(_In_ ULONG rampMs)
+{
+    UCHAR code;
+    ULONG stepMs;
+
+    if (rampMs == 0u) {
+        return 0u;
+    }
+    code = 1u;
+    stepMs = 2u;
+    while (stepMs < rampMs && code < KTZ_BL_CFG2_RAMP_MAX) {
+        stepMs <<= 1;
+        code++;
+    }
+    return code;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID KtzLoadTunables(
+    _In_ WDFDEVICE d,
+    _Out_ BOOLEAN *gammaOut,
+    _Out_ ULONG *rampMsOut,
+    _Out_ UCHAR *rampCodeOut
+)
+{
+    ULONG gammaRaw = KtzQueryDwordReg(d, L"GammaCurve", KTZ_DEFAULT_GAMMA_CURVE);
+    ULONG rampMs = KtzQueryDwordReg(d, L"RampStepMs", KTZ_DEFAULT_RAMP_MS);
+
+    *gammaOut = (gammaRaw != 0u) ? TRUE : FALSE;
+    *rampMsOut = rampMs;
+    *rampCodeOut = KtzRampMsToCode(rampMs);
+}
+
+static ULONG KtzMapBrightnessToDac(_In_ const DEV_CTX *c, _In_ ULONG brightness)
+{
+    ULONG dac;
+
+    if (brightness == 0u) {
+        return 0u;
+    }
+    if (brightness >= KTZ_MAX_BRT) {
+        return KTZ_MAX_BRT;
+    }
+    if (!c->gammaCurve) {
+        return brightness;
+    }
+
+    /* Perceptual quadratic mapping across 1..2047 while keeping 0=off and 2047=max. */
+    dac = (ULONG)(((ULONGLONG)brightness * (ULONGLONG)brightness + (KTZ_MAX_BRT / 2u)) / KTZ_MAX_BRT);
+    if (dac == 0u) {
+        dac = 1u;
+    } else if (dac > KTZ_MAX_BRT) {
+        dac = KTZ_MAX_BRT;
+    }
+    return dac;
 }
 
 static ULONG KtzComputeDimBrightness(_In_ ULONG active)
@@ -188,6 +283,48 @@ static VOID KtzEnsureBlSinksLocked(_In_ PDEV_CTX c)
     c->blSinksKnown = TRUE;
 }
 
+/* Caller holds c->lock at PASSIVE_LEVEL. Preserves lower control bits and leaves reg 0x09 untouched. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS KtzConfigureRampLocked(
+    _In_ PDEV_CTX c,
+    _In_ BOOLEAN haveCfg2,
+    _In_ UCHAR curCfg2,
+    _Out_ UCHAR *appliedCfg2
+)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+    UCHAR cfg2 = curCfg2;
+    UCHAR targetCfg2;
+
+    *appliedCfg2 = curCfg2;
+    if (!c->hwReady || !c->spb) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (!haveCfg2) {
+        st = KtzRead(c, KTZ_BL_CFG2, &cfg2);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+    }
+
+    targetCfg2 = (UCHAR)(KTZ_BL_CFG2_RSVD_BIT |
+        (((UCHAR)(c->rampCode & 0x0Fu)) << KTZ_BL_CFG2_RAMP_SHIFT) |
+        (cfg2 & KTZ_BL_CFG2_LOWER_MASK));
+    *appliedCfg2 = targetCfg2;
+
+    if (targetCfg2 != cfg2) {
+        st = KtzWrite(c, KTZ_BL_CFG2, targetCfg2);
+        if (!NT_SUCCESS(st)) {
+            *appliedCfg2 = cfg2;
+            return st;
+        }
+        LOG("BL_CFG2 updated 0x%02X -> 0x%02X (rampMs=%lu code=%lu)",
+            cfg2, targetCfg2, c->rampStepMs, (ULONG)c->rampCode);
+    }
+    return STATUS_SUCCESS;
+}
+
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS KtzSetHardwareLocked(_In_ PDEV_CTX c, _In_ ULONG brightness, _In_ BOOLEAN enable)
@@ -202,15 +339,18 @@ static NTSTATUS KtzSetHardwareLocked(_In_ PDEV_CTX c, _In_ ULONG brightness, _In
     KtzEnsureBlSinksLocked(c);
 
     if (enable && brightness > 0) {
+        ULONG dac;
+
         if (brightness > KTZ_MAX_BRT) {
             brightness = KTZ_MAX_BRT;
         }
+        dac = KtzMapBrightnessToDac(c, brightness);
         /* Write 11-bit brightness before asserting BL_EN so wake does not flash. */
-        st = KtzWrite(c, KTZ_BRT_LSB, (UCHAR)(brightness & 0x7u));
+        st = KtzWrite(c, KTZ_BRT_LSB, (UCHAR)(dac & 0x7u));
         if (!NT_SUCCESS(st)) {
             return st;
         }
-        st = KtzWrite(c, KTZ_BRT_MSB, (UCHAR)((brightness >> 3) & 0xFFu));
+        st = KtzWrite(c, KTZ_BRT_MSB, (UCHAR)((dac >> 3) & 0xFFu));
         if (!NT_SUCCESS(st)) {
             return st;
         }
@@ -294,6 +434,7 @@ NTSTATUS KtzDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     pnp.EvtDevicePrepareHardware = KtzPrepare;
     pnp.EvtDeviceReleaseHardware = KtzRelease;
     pnp.EvtDeviceD0Entry = KtzD0Entry;
+    pnp.EvtDeviceD0Exit = KtzD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, DEV_CTX);
@@ -308,6 +449,9 @@ NTSTATUS KtzDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     c->activeBrightness = KTZ_DEFAULT_BRT;
     c->displayState = (ULONG)PowerMonitorOn;
     c->blSinks = KTZ_DEFAULT_SINKS;
+    c->gammaCurve = (KTZ_DEFAULT_GAMMA_CURVE != 0u) ? TRUE : FALSE;
+    c->rampStepMs = KTZ_DEFAULT_RAMP_MS;
+    c->rampCode = KtzRampMsToCode(KTZ_DEFAULT_RAMP_MS);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
     lockAttrs.ParentObject = dev;
@@ -359,6 +503,9 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     PDEV_CTX c = GetCtx(dev);
     ULONG i;
     ULONG initBrt;
+    BOOLEAN gammaCurve;
+    ULONG rampStepMs;
+    UCHAR rampCode;
     NTSTATUS st;
     WDF_OBJECT_ATTRIBUTES a;
     WDF_IO_TARGET_OPEN_PARAMS op;
@@ -410,12 +557,16 @@ NTSTATUS KtzPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     }
 
     initBrt = KtzQueryBrightnessReg(dev);
+    KtzLoadTunables(dev, &gammaCurve, &rampStepMs, &rampCode);
 
     WdfWaitLockAcquire(c->lock, NULL);
     c->activeBrightness = initBrt;
     c->currentBrightness = initBrt;
     c->displayState = (ULONG)PowerMonitorOn;
     c->userBlanked = FALSE;
+    c->gammaCurve = gammaCurve;
+    c->rampStepMs = rampStepMs;
+    c->rampCode = rampCode;
     c->hwReady = TRUE;
     WdfWaitLockRelease(c->lock);
 
@@ -478,6 +629,8 @@ NTSTATUS KtzD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         KTZ_BRT_MSB, KTZ_BL_EN, KTZ_BIAS_CFG1, KTZ_FLAG
     };
     UCHAR v[sizeof(regs)] = { 0 };
+    UCHAR cfg2Applied = 0;
+    BOOLEAN gammaCurve;
     ULONG i, okmask = 0, packed = 0;
     NTSTATUS st, first = STATUS_SUCCESS, setSt;
 
@@ -499,21 +652,47 @@ NTSTATUS KtzD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         LOG("reg 0x%02X = 0x%02X st=0x%08X", regs[i], v[i], st);
     }
 
+    if ((okmask & (1u << 2)) != 0u) {
+        (VOID)KtzConfigureRampLocked(c, TRUE, v[2], &cfg2Applied);
+    } else {
+        cfg2Applied = v[2];
+    }
+
     packed = ((ULONG)v[4] << 3) | (v[3] & 7u);
     setSt = KtzApplyDisplayStateLocked(c);
+    gammaCurve = c->gammaCurve;
 
     WdfWaitLockRelease(c->lock);
 
     KtzSaveDword(dev, L"KtzReadOkMask", okmask);
     KtzSaveDword(dev, L"KtzFirstError", (ULONG)first);
     KtzSaveDword(dev, L"KtzDeviceId", v[0]);
+    KtzSaveDword(dev, L"KtzBlCfg2", cfg2Applied);
     KtzSaveDword(dev, L"KtzBlEn", v[5]);
     KtzSaveDword(dev, L"KtzBrightnessNow", packed);
+    KtzSaveDword(dev, L"KtzGammaCurve", gammaCurve ? 1u : 0u);
     KtzSaveDword(dev, L"KtzLastSetStatus", (ULONG)setSt);
-    LOG("id=0x%02X bl_en=0x%02X brightness=%lu okmask=0x%02X apply=0x%08X",
-        v[0], v[5], packed, okmask, setSt);
+    LOG("id=0x%02X cfg2=0x%02X bl_en=0x%02X brightness=%lu gamma=%u okmask=0x%02X apply=0x%08X",
+        v[0], cfg2Applied, v[5], packed, gammaCurve ? 1u : 0u, okmask, setSt);
 
     return STATUS_SUCCESS; /* never fail start: a dead I2C read must not take the device down */
+}
+
+_Use_decl_annotations_
+NTSTATUS KtzD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
+{
+    PDEV_CTX c = GetCtx(dev);
+    NTSTATUS st = STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(c->lock, NULL);
+    if (c->hwReady && c->spb != NULL) {
+        /* Switch backlight off on D0 exit while keeping reg 0x09 LCD bias untouched. */
+        st = KtzSetHardwareLocked(c, 0u, FALSE);
+    }
+    WdfWaitLockRelease(c->lock);
+
+    LOG("D0 exit -> D%d st=0x%08X", (int)target - 1, st);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -658,11 +837,21 @@ VOID KtzEvtIoDeviceControl(
 
     case IOCTL_KTZ8866_RELOAD_REGISTRY: {
         ULONG want = KtzQueryBrightnessReg(dev);
+        BOOLEAN gammaCurve;
+        ULONG rampStepMs;
+        UCHAR rampCode;
+        UCHAR cfg2Applied = 0;
+
+        KtzLoadTunables(dev, &gammaCurve, &rampStepMs, &rampCode);
 
         WdfWaitLockAcquire(c->lock, NULL);
         if (!c->hwReady || !c->spb) {
             st = STATUS_DEVICE_NOT_READY;
         } else {
+            c->gammaCurve = gammaCurve;
+            c->rampStepMs = rampStepMs;
+            c->rampCode = rampCode;
+            (VOID)KtzConfigureRampLocked(c, FALSE, 0u, &cfg2Applied);
             c->userBlanked = FALSE;
             c->activeBrightness = want;
             st = KtzApplyDisplayStateLocked(c);

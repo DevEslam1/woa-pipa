@@ -135,10 +135,13 @@
 #define BQ_TDIE_ALM_BASE_C      25u
 #define BQ_TDIE_ALM_MAX_C       150u
 
-#define BQ_TS_DEFAULT_4P1_PCT   ((UCHAR)0x15u) /* 4.1% per pipa DTS */
-#define BQ_SPB_TIMEOUT_MS       500u
-#define BQ_MIN_POLL_MS          100u
-#define BQ_MAX_POLL_MS          60000u
+#define BQ_TS_DEFAULT_4P1_PCT       ((UCHAR)0x15u) /* 4.1% per pipa DTS */
+#define BQ_SPB_TIMEOUT_MS           500u
+#define BQ_MIN_POLL_MS              100u
+#define BQ_MAX_POLL_MS              60000u
+#define BQ_WDT_MAX_POLL_MS          10000u
+#define BQ_CUTBACK_DIE_TEMP_CX10    850L  /* 85.0 C die temperature cutback */
+#define BQ_CUTBACK_VBAT_MV          4450u /* 4.45 V battery voltage cutback */
 
 static const GUID PIPABATT_GUID_DEVINTERFACE = GUID_DEVINTERFACE_PIPA_BATT_INIT;
 
@@ -514,11 +517,42 @@ static NTSTATUS PipaBattProgramLimitsLocked(_In_ PDEV_CTX c, _In_ const PIPABATT
     return STATUS_SUCCESS;
 }
 
+/* Caller holds c->lock at PASSIVE_LEVEL. Unconditionally writes BQ_REG_CONTROL to reset WDT. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaBattKickWatchdogLocked(_In_ PDEV_CTX c)
+{
+    UCHAR cur = 0u;
+    UCHAR next;
+    NTSTATUS st;
+
+    st = PipaBattReadReg(c, BQ_REG_CONTROL, &cur);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    next = (UCHAR)((cur & (UCHAR)(~(BQ_CTL_REG_RST | BQ_CTL_WATCHDOG_DIS | BQ_CTL_WATCHDOG_MASK))) |
+                   BQ_CTL_WATCHDOG_30S);
+    return PipaBattWriteReg(c, BQ_REG_CONTROL, next);
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaBattProgramSafetyLocked(_In_ PDEV_CTX c, _In_ BOOLEAN enableWatchdog)
+{
+    if (enableWatchdog) {
+        return PipaBattKickWatchdogLocked(c);
+    }
+    return PipaBattUpdateBits(
+        c,
+        BQ_REG_CONTROL,
+        (UCHAR)(BQ_CTL_WATCHDOG_DIS | BQ_CTL_WATCHDOG_MASK),
+        BQ_CTL_WATCHDOG_DIS);
+}
+
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS PipaBattSetPumpLocked(_In_ PDEV_CTX c, _In_ BOOLEAN enable)
 {
-    UCHAR ctlVal;
     UCHAR chgVal;
     NTSTATUS st;
 
@@ -526,18 +560,28 @@ static NTSTATUS PipaBattSetPumpLocked(_In_ PDEV_CTX c, _In_ BOOLEAN enable)
     chgVal = (UCHAR)(BQ_CHG_TSBUS_DIS | BQ_CHG_TSBAT_DIS | BQ_CHG_TDIE_DIS);
     if (enable) {
         chgVal |= BQ_CHG_EN_BIT;
-    }
 
-    /* When pump is enabled and polling is active, arm 30s WDT fail-safe; else disable WDT */
-    ctlVal = (enable && c->pollIntervalMs > 0) ? BQ_CTL_WATCHDOG_30S : BQ_CTL_WATCHDOG_DIS;
-    st = PipaBattUpdateBits(c, BQ_REG_CONTROL, (UCHAR)(BQ_CTL_WATCHDOG_DIS | BQ_CTL_WATCHDOG_MASK), ctlVal);
-    if (!NT_SUCCESS(st)) {
-        return st;
-    }
-
-    st = PipaBattWriteReg(c, BQ_REG_CHRG_CTRL, chgVal);
-    if (!NT_SUCCESS(st)) {
-        return st;
+        /* Arm 30s hardware watchdog before enabling switching */
+        st = PipaBattProgramSafetyLocked(c, TRUE);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = PipaBattWriteReg(c, BQ_REG_CHRG_CTRL, chgVal);
+        if (!NT_SUCCESS(st)) {
+            (VOID)PipaBattProgramSafetyLocked(c, FALSE);
+            return st;
+        }
+    } else {
+        /* Stop pump switching first, then disable hardware watchdog in monitor-only mode */
+        st = PipaBattWriteReg(c, BQ_REG_CHRG_CTRL, chgVal);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        c->telemetry.PumpEnabled = 0u;
+        st = PipaBattProgramSafetyLocked(c, FALSE);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
     }
 
     c->telemetry.PumpEnabled = enable ? 1u : 0u;
@@ -650,11 +694,6 @@ static NTSTATUS PipaBattRefreshTelemetryLocked(_In_ PDEV_CTX c)
         return st;
     }
 
-    /* Kick watchdog cleanly while pump is enabled */
-    if (c->telemetry.PumpEnabled != 0 && c->pollIntervalMs > 0) {
-        (VOID)PipaBattUpdateBits(c, BQ_REG_CONTROL, (UCHAR)(BQ_CTL_WATCHDOG_DIS | BQ_CTL_WATCHDOG_MASK), BQ_CTL_WATCHDOG_30S);
-    }
-
     /* Refresh PumpEnabled from hardware CHRG_CTRL (0x0C) bit 7 */
     c->telemetry.PumpEnabled = (statBlock[2] & BQ_CHG_EN_BIT) ? 1u : 0u;
 
@@ -705,6 +744,33 @@ static NTSTATUS PipaBattRefreshTelemetryLocked(_In_ PDEV_CTX c)
     return STATUS_SUCCESS;
 }
 
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static BOOLEAN PipaBattCheckPumpCutbackLocked(_In_ PDEV_CTX c)
+{
+    NTSTATUS cutSt;
+    LONG tdieAbs;
+
+    if (c->telemetry.PumpEnabled == 0u) {
+        return FALSE;
+    }
+
+    if (c->telemetry.DieTempCx10 >= BQ_CUTBACK_DIE_TEMP_CX10 ||
+        c->telemetry.VbatMv >= BQ_CUTBACK_VBAT_MV) {
+        cutSt = PipaBattSetPumpLocked(c, FALSE);
+        tdieAbs = (c->telemetry.DieTempCx10 < 0) ? -c->telemetry.DieTempCx10 : c->telemetry.DieTempCx10;
+        LOG("SAFETY CUTBACK: disabling pump (DieTemp=%ld.%ld C Vbat=%lu mV) st=0x%08X",
+            c->telemetry.DieTempCx10 / 10L,
+            tdieAbs % 10L,
+            c->telemetry.VbatMv,
+            cutSt);
+        c->telemetry.LastI2cStatus = (ULONG)cutSt;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS PipaBattPollOnce(_In_ PDEV_CTX c)
 {
@@ -718,6 +784,11 @@ static NTSTATUS PipaBattPollOnce(_In_ PDEV_CTX c)
         return STATUS_DEVICE_NOT_READY;
     }
     st = PipaBattRefreshTelemetryLocked(c);
+    if (NT_SUCCESS(st) && c->telemetry.PumpEnabled != 0u) {
+        if (!PipaBattCheckPumpCutbackLocked(c)) {
+            (VOID)PipaBattKickWatchdogLocked(c);
+        }
+    }
     snap = c->telemetry;
     RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
     WdfWaitLockRelease(c->lock);
@@ -921,6 +992,13 @@ NTSTATUS PipaBattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
     if (pollMs != 0u) {
         pollMs = ClampUlong(pollMs, BQ_MIN_POLL_MS, BQ_MAX_POLL_MS);
     }
+    if (enablePump != 0u) {
+        if (pollMs == 0u) {
+            pollMs = PIPABATT_DEFAULT_POLL_MS;
+        } else if (pollMs > BQ_WDT_MAX_POLL_MS) {
+            pollMs = BQ_WDT_MAX_POLL_MS;
+        }
+    }
 
     WdfWaitLockAcquire(c->lock, NULL);
     c->enableFastChargePump = (enablePump != 0u) ? TRUE : FALSE;
@@ -972,7 +1050,9 @@ NTSTATUS PipaBattD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     initSt = PipaBattInitHardwareLocked(c);
     if (NT_SUCCESS(initSt)) {
         PipaBattSleepMs(15); /* allow first ADC conversion cycle to settle */
-        (VOID)PipaBattRefreshTelemetryLocked(c);
+        if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && c->telemetry.PumpEnabled != 0u) {
+            (VOID)PipaBattCheckPumpCutbackLocked(c);
+        }
     }
     snap = c->telemetry;
     pollMs = c->pollIntervalMs;
@@ -1162,6 +1242,7 @@ VOID PipaBattEvtIoDeviceControl(
         PVOID inBuf = NULL;
         size_t inLen = 0;
         BOOLEAN enable;
+        ULONG startTimerMs = 0u;
         PIPABATT_TELEMETRY snap;
         WCHAR chipCopy[16];
 
@@ -1182,11 +1263,25 @@ VOID PipaBattEvtIoDeviceControl(
         }
         st = PipaBattSetPumpLocked(c, enable);
         if (NT_SUCCESS(st)) {
-            (VOID)PipaBattRefreshTelemetryLocked(c);
+            if (NT_SUCCESS(PipaBattRefreshTelemetryLocked(c)) && enable) {
+                (VOID)PipaBattCheckPumpCutbackLocked(c);
+            }
+            if (c->telemetry.PumpEnabled != 0u) {
+                if (c->pollIntervalMs == 0u) {
+                    c->pollIntervalMs = PIPABATT_DEFAULT_POLL_MS;
+                } else if (c->pollIntervalMs > BQ_WDT_MAX_POLL_MS) {
+                    c->pollIntervalMs = BQ_WDT_MAX_POLL_MS;
+                }
+                startTimerMs = c->pollIntervalMs;
+            }
         }
         snap = c->telemetry;
         RtlCopyMemory(chipCopy, c->chipName, sizeof(chipCopy));
         WdfWaitLockRelease(c->lock);
+
+        if (startTimerMs > 0u && InterlockedCompareExchange(&c->pollingActive, 1, 0) == 0) {
+            (VOID)WdfTimerStart(c->pollTimer, WDF_REL_TIMEOUT_IN_MS(startTimerMs));
+        }
 
         PipaBattSaveTelemetryRegistry(dev, &snap, chipCopy);
         LOG("IOCTL set pump=%u st=0x%08X", (ULONG)enable, st);

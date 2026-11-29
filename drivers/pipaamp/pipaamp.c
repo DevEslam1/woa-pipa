@@ -83,6 +83,39 @@ static const CHAR g_TlmmTileMap[PIPA_TLMM_PIN_CNT + 1] =
 #define AW_SYSCTRL2_VOL_MASK        0x03FFu
 #define AW_SAFE_INIT_VOL_ATTEN      0x0060u /* 96 * 0.125 dB = -12.0 dB safe initial cap */
 
+/* AW88261 SYSST (0x01) status and fault bits */
+#define AW_SYSST_PLLS               0x0001u /* Bit 0: PLL locked */
+#define AW_SYSST_OTHS               0x0002u /* Bit 1: Over-temperature high status */
+#define AW_SYSST_OCDS               0x0008u /* Bit 3: Output over-current status */
+#define AW_SYSST_CLKS               0x0010u /* Bit 4: I2S/TDM clock stable */
+#define AW_SYSST_NOCLKS             0x0020u /* Bit 5: Missing reference/TDM clock */
+#define AW_SYSST_SWS                0x0100u /* Bit 8: Switching stage active */
+#define AW_SYSST_BSTS               0x0200u /* Bit 9: Boost startup finished */
+#define AW_SYSST_OVPS               0x0400u /* Bit 10: Boost OVP status */
+#define AW_SYSST_BSTOCS             0x0800u /* Bit 11: Boost over-current status */
+#define AW_SYSST_UVLS               0x4000u /* Bit 14: VDD under-voltage lockout */
+#define AW_SYSST_OVP2S              0x8000u /* Bit 15: Boost OVP2 status */
+
+/* AW88261 SYSINT (0x02) read-clear interrupt fault bits */
+#define AW_SYSINT_OTHI              0x0006u /* Bits 1..2: Over-temperature / thermal warning */
+#define AW_SYSINT_OCDI              0x0008u /* Bit 3: Over-current interrupt */
+#define AW_SYSINT_NOCLKI            0x0060u /* Bits 5..6: Missing clock interrupt */
+#define AW_SYSINT_OVPI              0x0400u /* Bit 10: Boost OVP interrupt */
+#define AW_SYSINT_BSTOCI            0x0800u /* Bit 11: Boost over-current interrupt */
+#define AW_SYSINT_UVLI              0x4000u /* Bit 14: UVLO / POR interrupt */
+#define AW_SYSINT_OVP2I             0x8000u /* Bit 15: Boost OVP2 interrupt */
+
+/* Decoded diagnostic fault flags logged by PipaAmpEvtInterruptWorkItem */
+#define PIPAAMP_FAULT_OVP           0x0001u
+#define PIPAAMP_FAULT_UVLO          0x0002u
+#define PIPAAMP_FAULT_OTW           0x0004u
+#define PIPAAMP_FAULT_OCD           0x0008u
+#define PIPAAMP_FAULT_BOOST         0x0010u
+#define PIPAAMP_FAULT_NOCLK         0x0020u
+#define PIPAAMP_FAULT_LATCHED_OFF   0x0040u
+
+#define AW_FAULT_RECOVERY_INTERVAL_100NS 50000000ULL /* 5 seconds in 100ns ticks */
+
 /* Awinic ACF v1.0.0 binary structures */
 #define AW_ACF_MAGIC_ID             0x0A15F908u
 #define AW_ACF_DATA_TYPE_REG        4u
@@ -192,6 +225,10 @@ typedef struct _DEV_CTX {
     BOOLEAN uidResolved;
     BOOLEAN hwReady;
     BOOLEAN userMuted;
+    BOOLEAN hasRuntimeVol;
+    ULONG runtimeVolAtten;
+    BOOLEAN hasFaultRecoveryTime;
+    ULONGLONG lastFaultRecovery100ns;
     ULONG initVolAtten;
     USHORT activeSysCtrl;
     PIPAAMP_STATUS status;
@@ -766,6 +803,8 @@ static VOID PipaAmpSaveTelemetryRegistry(_In_ WDFDEVICE dev, _In_ const PIPAAMP_
     PipaAmpAssignDword(k, L"I2sCtrl2",         s->I2sCtrl2);
     PipaAmpAssignDword(k, L"IrqCount",         s->IrqCount);
     PipaAmpAssignDword(k, L"LastI2cStatus",    s->LastI2cStatus);
+    PipaAmpAssignDword(k, L"CurrentVolAtten",  s->CurrentVolAtten);
+    PipaAmpAssignDword(k, L"FaultRecoveries",  s->FaultRecoveries);
 
     WdfRegistryClose(k);
 }
@@ -1200,6 +1239,7 @@ static NTSTATUS PipaAmpRefreshRegsLocked(_In_ PDEV_CTX c)
     c->status.SysCtrl2 = (ULONG)sysCtrl2;
     c->status.I2sCtrl1 = (ULONG)i2s1;
     c->status.I2sCtrl2 = (ULONG)i2s2;
+    c->status.CurrentVolAtten = (ULONG)(sysCtrl2 & AW_SYSCTRL2_VOL_MASK);
     c->status.IrqCount = (ULONG)InterlockedCompareExchange(&c->irqCount, 0, 0);
 
     if (c->status.AmpState != (ULONG)PIPAAMP_STATE_PROBE_FAILED &&
@@ -1256,6 +1296,82 @@ static USHORT PipaAmpApplySafeVolCap(_In_ USHORT reg05Val, _In_ ULONG minAtten)
         return (USHORT)((reg05Val & keepMask) | (USHORT)minAtten);
     }
     return reg05Val;
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaAmpSetVolumeLocked(_In_ PDEV_CTX c, _In_ ULONG volAtten)
+{
+    NTSTATUS st;
+    USHORT curCtrl2 = 0u;
+    USHORT newCtrl2;
+    const USHORT keepMask = (USHORT)(0xFFFFu & ~AW_SYSCTRL2_VOL_MASK);
+
+    if (volAtten > AW_SYSCTRL2_VOL_MASK) {
+        volAtten = AW_SYSCTRL2_VOL_MASK;
+    }
+
+    st = PipaAmpReadReg16(c, AW_REG_SYSCTRL2, &curCtrl2);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    newCtrl2 = (USHORT)((curCtrl2 & keepMask) | (USHORT)volAtten);
+    st = PipaAmpWriteReg16(c, AW_REG_SYSCTRL2, newCtrl2);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    c->hasRuntimeVol = TRUE;
+    c->runtimeVolAtten = volAtten;
+    c->status.SysCtrl2 = (ULONG)newCtrl2;
+    c->status.CurrentVolAtten = volAtten;
+    (VOID)PipaAmpRefreshRegsLocked(c);
+    return STATUS_SUCCESS;
+}
+
+/* Decode AW88261 SYSST (0x01) and SYSINT (0x02) protection and clock fault flags. */
+static ULONG PipaAmpDecodeFaults(
+    _In_ USHORT sysSt,
+    _In_ USHORT sysInt,
+    _In_ USHORT sysCtrl,
+    _In_ BOOLEAN shouldBeActive
+)
+{
+    ULONG faults = 0u;
+
+    if (((sysSt & (AW_SYSST_OVPS | AW_SYSST_OVP2S)) != 0u) ||
+        ((sysInt & (AW_SYSINT_OVPI | AW_SYSINT_OVP2I)) != 0u)) {
+        faults |= PIPAAMP_FAULT_OVP;
+    }
+    if (((sysSt & AW_SYSST_UVLS) != 0u) ||
+        ((sysInt & AW_SYSINT_UVLI) != 0u)) {
+        faults |= PIPAAMP_FAULT_UVLO;
+    }
+    if (((sysSt & AW_SYSST_OTHS) != 0u) ||
+        ((sysInt & AW_SYSINT_OTHI) != 0u)) {
+        faults |= PIPAAMP_FAULT_OTW;
+    }
+    if (((sysSt & AW_SYSST_OCDS) != 0u) ||
+        ((sysInt & AW_SYSINT_OCDI) != 0u)) {
+        faults |= PIPAAMP_FAULT_OCD;
+    }
+    if (((sysSt & AW_SYSST_BSTOCS) != 0u) ||
+        ((sysInt & AW_SYSINT_BSTOCI) != 0u) ||
+        (shouldBeActive && ((sysSt & AW_SYSST_CLKS) != 0u) &&
+         ((sysSt & (AW_SYSST_BSTS | AW_SYSST_SWS)) != (AW_SYSST_BSTS | AW_SYSST_SWS)))) {
+        faults |= PIPAAMP_FAULT_BOOST;
+    }
+    if (((sysSt & AW_SYSST_NOCLKS) != 0u) ||
+        (((sysInt & AW_SYSINT_NOCLKI) != 0u) && ((sysSt & AW_SYSST_CLKS) == 0u))) {
+        faults |= PIPAAMP_FAULT_NOCLK;
+    }
+    if (shouldBeActive &&
+        ((sysCtrl & (AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD | AW_SYSCTRL_PWDN)) != 0u)) {
+        faults |= PIPAAMP_FAULT_LATCHED_OFF;
+    }
+
+    return faults;
 }
 
 /* Caller holds c->lock at PASSIVE_LEVEL. */
@@ -1469,6 +1585,9 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
 
     c->status.AcfRegCount = writesDone;
     if (NT_SUCCESS(st)) {
+        if (c->hasRuntimeVol) {
+            (VOID)PipaAmpSetVolumeLocked(c, c->runtimeVolAtten);
+        }
         PipaAmpSleepMs(2u);
         (VOID)PipaAmpRefreshRegsLocked(c);
     } else {
@@ -1484,9 +1603,10 @@ static NTSTATUS PipaAmpInitializeHardware(_In_ PDEV_CTX c)
     }
 
     PipaAmpSaveTelemetryRegistry(c->device, &snap);
-    LOG("init UID=%lu ch=%lu slot=%lu gpio=%lu addr=0x%02lX id=0x%04lX acf=%lu writes=%lu state=%lu sysst=0x%04lX sysint=0x%04lX st=0x%08lX",
+    LOG("init UID=%lu ch=%lu slot=%lu gpio=%lu addr=0x%02lX id=0x%04lX acf=%lu writes=%lu state=%lu vol=0x%03lX rec=%lu sysst=0x%04lX sysint=0x%04lX st=0x%08lX",
         snap.Uid, snap.Channel, snap.RxSlot, snap.ResetGpio, snap.I2cAddr,
         snap.ChipId, snap.AcfLoaded, snap.AcfRegCount, snap.AmpState,
+        snap.CurrentVolAtten, snap.FaultRecoveries,
         snap.SysSt, snap.IntStatus, (ULONG)st);
 
     return st;
@@ -1770,20 +1890,82 @@ VOID PipaAmpEvtInterruptWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObj
     PDEV_CTX c = GetCtx(dev);
     PIPAAMP_STATUS snap;
     NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    NTSTATUS recSt = STATUS_SUCCESS;
+    ULONG faults = 0u;
+    BOOLEAN shouldBeActive = FALSE;
+    BOOLEAN ampOff = FALSE;
+    BOOLEAN elecFault = FALSE;
+    BOOLEAN clockLatchedFault = FALSE;
+    BOOLEAN needRecovery = FALSE;
+    BOOLEAN doRecovery = FALSE;
+    BOOLEAN rateLimited = FALSE;
+    ULONGLONG now100ns = 0ULL;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
 
     WdfWaitLockAcquire(c->lock, NULL);
     if (c->hwReady && c->spb != NULL) {
         st = PipaAmpRefreshRegsLocked(c);
+        if (NT_SUCCESS(st)) {
+            USHORT sysSt = (USHORT)(c->status.SysSt & 0xFFFFu);
+            USHORT sysInt = (USHORT)(c->status.IntStatus & 0xFFFFu);
+            USHORT sysCtrl = (USHORT)(c->status.SysCtrl & 0xFFFFu);
+
+            shouldBeActive = (c->status.EnableSpeakerAmp != 0u && !c->userMuted) ? TRUE : FALSE;
+            faults = PipaAmpDecodeFaults(sysSt, sysInt, sysCtrl, shouldBeActive);
+            ampOff = ((sysCtrl & (AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD | AW_SYSCTRL_PWDN)) != 0u ||
+                      ((sysSt & AW_SYSST_SWS) == 0u)) ? TRUE : FALSE;
+            elecFault = ((faults & (PIPAAMP_FAULT_OVP | PIPAAMP_FAULT_UVLO | PIPAAMP_FAULT_OTW |
+                                    PIPAAMP_FAULT_OCD | PIPAAMP_FAULT_BOOST)) != 0u) ? TRUE : FALSE;
+            clockLatchedFault = ((faults & PIPAAMP_FAULT_NOCLK) != 0u &&
+                                 ((sysCtrl & (AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD | AW_SYSCTRL_PWDN)) != 0u ||
+                                  (sysInt & AW_SYSINT_NOCLKI) != 0u)) ? TRUE : FALSE;
+            needRecovery = (shouldBeActive && ampOff &&
+                            (elecFault || clockLatchedFault ||
+                             ((faults & PIPAAMP_FAULT_LATCHED_OFF) != 0u && sysInt != 0u)))
+                ? TRUE : FALSE;
+
+            if (needRecovery) {
+                now100ns = KeQueryInterruptTime();
+                if (!c->hasFaultRecoveryTime ||
+                    (now100ns - c->lastFaultRecovery100ns) >= AW_FAULT_RECOVERY_INTERVAL_100NS) {
+                    c->hasFaultRecoveryTime = TRUE;
+                    c->lastFaultRecovery100ns = now100ns;
+                    c->status.FaultRecoveries++;
+                    doRecovery = TRUE;
+                } else {
+                    rateLimited = TRUE;
+                }
+            }
+        }
     }
     snap = c->status;
     WdfWaitLockRelease(c->lock);
 
     if (NT_SUCCESS(st)) {
         PipaAmpSaveTelemetryRegistry(dev, &snap);
-        LOG("UID=%lu IRQ #%lu sysst=0x%04lX sysint=0x%04lX",
-            snap.Uid, snap.IrqCount, snap.SysSt, snap.IntStatus);
+        LOG("UID=%lu IRQ #%lu sysst=0x%04lX sysint=0x%04lX faults=0x%02lX [ovp=%lu uvlo=%lu otw=%lu ocd=%lu bst=%lu noclk=%lu latch=%lu] rec=%lu",
+            snap.Uid,
+            snap.IrqCount,
+            snap.SysSt,
+            snap.IntStatus,
+            faults,
+            (ULONG)((faults & PIPAAMP_FAULT_OVP) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_UVLO) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_OTW) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_OCD) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_BOOST) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_NOCLK) ? 1u : 0u),
+            (ULONG)((faults & PIPAAMP_FAULT_LATCHED_OFF) ? 1u : 0u),
+            snap.FaultRecoveries);
+
+        if (rateLimited) {
+            LOG("UID=%lu fault auto-recovery skipped (5s rate limit active)", snap.Uid);
+        } else if (doRecovery) {
+            recSt = PipaAmpInitializeHardware(c);
+            LOG("UID=%lu fault auto-recovery #%lu completed st=0x%08lX",
+                snap.Uid, snap.FaultRecoveries, (ULONG)recSt);
+        }
     }
 }
 
@@ -1877,6 +2059,10 @@ VOID PipaAmpEvtIoDeviceControl(
         size_t outLen = 0;
         PIPAAMP_STATUS snap;
 
+        WdfWaitLockAcquire(c->lock, NULL);
+        c->hasRuntimeVol = FALSE;
+        WdfWaitLockRelease(c->lock);
+
         st = PipaAmpInitializeHardware(c);
         WdfWaitLockAcquire(c->lock, NULL);
         snap = c->status;
@@ -1889,6 +2075,50 @@ VOID PipaAmpEvtIoDeviceControl(
                 info = sizeof(snap);
             }
         }
+        break;
+    }
+
+    case IOCTL_PIPAAMP_SET_VOLUME: {
+        PVOID inBuf = NULL;
+        PVOID outBuf = NULL;
+        size_t inLen = 0;
+        size_t outLen = 0;
+        ULONG reqVol = 0u;
+        ULONG clampedVol = 0u;
+        PIPAAMP_STATUS snap;
+
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
+        if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
+            if (NT_SUCCESS(st)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            }
+            break;
+        }
+
+        reqVol = *(const ULONG *)inBuf;
+        clampedVol = (reqVol > AW_SYSCTRL2_VOL_MASK) ? AW_SYSCTRL2_VOL_MASK : reqVol;
+
+        WdfWaitLockAcquire(c->lock, NULL);
+        if (!c->hwReady || c->spb == NULL) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else if (c->status.ChipId == 0u || c->status.ChipId == 0xFFFFu) {
+            st = STATUS_DEVICE_NOT_CONNECTED;
+        } else {
+            st = PipaAmpSetVolumeLocked(c, clampedVol);
+        }
+        snap = c->status;
+        WdfWaitLockRelease(c->lock);
+
+        PipaAmpSaveTelemetryRegistry(dev, &snap);
+        if (NT_SUCCESS(st) && outputBufferLength >= sizeof(PIPAAMP_STATUS)) {
+            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(request, sizeof(PIPAAMP_STATUS), &outBuf, &outLen)) &&
+                outLen >= sizeof(PIPAAMP_STATUS)) {
+                RtlCopyMemory(outBuf, &snap, sizeof(snap));
+                info = sizeof(snap);
+            }
+        }
+        LOG("IOCTL UID=%lu set_vol req=0x%04lX clamped=0x%04lX cur=0x%04lX st=0x%08lX",
+            snap.Uid, reqVol, clampedVol, snap.CurrentVolAtten, (ULONG)st);
         break;
     }
 

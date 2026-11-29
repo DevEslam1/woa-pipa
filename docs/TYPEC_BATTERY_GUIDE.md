@@ -8,13 +8,13 @@ This guide explains how to deploy, configure, and test the **battery subsystem (
 
 | Component | Bus / Physical Base | ACPI `_HID` | Driver | Role |
 |---|---|---|---|---|
-| **Native PM8150B Fuel Gauge (Default)** | SPMI Arbiter v5 EE0 (`0x0C440000` / `0x0E600000`, SID 2 `@0x4000`/`@0x1000`) | `PIPA\PM8150B_BATT` (child PDO of `pipapwr`) | `pipafg.sys` (`drivers/pipafg/`) | Standalone `battc.sys` miniclass ported from `woa-pipa-v2` (reports live SoC, voltage, rate, temperature directly over SPMI); **selected by default (`-BatteryDriver pipafg` / `--battery-driver pipafg`)** while Kona `qcbattmngr8250`/`qcbattminiclass8250` are automatically skipped to prevent duplicate battery devices |
+| **Native PM8150B Fuel Gauge (Default)** | SPMI Arbiter v5 EE0 (`0x0C440000` / `0x0E600000`, SID 2 `@0x4000`/`@0x1000`) | `PIPA\PM8150B_BATT` (child PDO of `pipapwr`) | `pipafg.sys` (`drivers/pipafg/`) | Standalone `battc.sys` miniclass (`WDFWAITLOCK` + `BattSampleWork` `PASSIVE_LEVEL` SPMI polling, cached SID 2 APIDs, thresholded `BatteryClassStatusNotify`, `BattD0Exit`/`BattD0Entry`); **selected by default (`-BatteryDriver pipafg` / `--battery-driver pipafg`)** while Kona `qcbattmngr8250`/`qcbattminiclass8250` are automatically skipped to prevent duplicate battery devices |
 | **PMIC Battery & Fuel Gauge (Kona BSP Alternative)** | SPMI / PM8150B | `ACPI\QCOM2531` (`PMBT`), `ACPI\QCOM252D` (`PMBM`), `ACPI\QCOM257F` (`BCL1`), `ACPI\QCOM2512` (`ADC1..3`) | `qcbattmngr8250`, `qcbattminiclass8250`, `qcfgbcl8250` + `qcfgbclext8250`, `qcadc8250` | Legacy Kona battery stack; `qcbattmngr8250`/`qcbattminiclass8250` are skipped by default (`pipafg` mode) and enabled only via `--battery-driver kona` / `-BatteryDriver kona` (which sets `pipapwr\DisableBatteryChild=1`), while `qcfgbcl8250` and `qcadc8250` remain active in all modes |
-| **2:1 Fast-Charge Pump** | `i2c16` (`QUP2 SE2 @ 0x00888000`) addr `0x66`, IRQ `GPIO 68` | `ACPI\PIPA2597` (`TI BQ25970` / `Southchip SC8551`) | `pipabatt.sys` (`drivers/pipabatt/`) | Telemetry monitor (`VBUS/IBUS/VBAT/IBAT/VOUT/TDIE`) + OVP/OCP protection; **charge pump disabled by default (`EnableFastChargePump=0`)** |
+| **2:1 Fast-Charge Pump** | `i2c16` (`QUP2 SE2 @ 0x00888000`) addr `0x66`, IRQ `GPIO 68` | `ACPI\PIPA2597` (`TI BQ25970` / `Southchip SC8551`) | `pipabatt.sys` (`drivers/pipabatt/`) | Telemetry monitor (`VBUS/IBUS/VBAT/IBAT/VOUT/TDIE`), OVP/OCP protection, **30 s hardware watchdog** (`BQ_CTL_WATCHDOG_30S`) + automatic **thermal/voltage safety cutback** (`>= 85.0 C` or `>= 4.45 V`) when pump is active; **charge pump disabled by default (`EnableFastChargePump=0`)** |
 | **PMIC Type-C Controller** | SPMI / PM8150B (`LDO2_A 3.1V`) | `ACPI\QCOM2582` (`PTCC`) | `qcpmictcc8250` | Detects USB-C attach/detach, CC1/CC2 orientation, and initial role swap |
 | **USB Type-C Port Manager (UCM-TCPM)** | Bound to `PTCC` & `CFSA` | `ACPI\QCOM257D` (`UCP0`, `_CID QCOMFFE4`) | `qcusbctcpm8250` | Negotiates USB PD (`Sink 5V/3A, 5-9V/5A`, `Source 5V/3A`) and DisplayPort Alt-Mode (`SVID 0xFF01`, `VDO 0x1C46`) |
-| **SBU / Analog Audio Switch** | `i2c15` (`QUP2 SE1 @ 0x00884000`) addr `0x42` | `ACPI\FSA04480` (`CFSA`) | `pipausbc.sys` (`drivers/pipausbc/`) | Routes SBU lines (`AUX`/`HPD`/Audio) and tracks switch state |
-| **USB3 / DP-Alt Redriver** | `i2c17` (`QUP2 SE3 @ 0x0088C000`) addr `0x28` | `ACPI\PIPA5169` (`Parade PS5169`) | `pipausbc.sys` (`drivers/pipausbc/`) | Configures SuperSpeed USB3 & DisplayPort Alt-Mode lanes (normal / flipped / 2-lane / 4-lane) |
+| **SBU / Analog Audio Switch** | `i2c15` (`QUP2 SE1 @ 0x00884000`) addr `0x42` | `ACPI\FSA04480` (`CFSA`) | `pipausbc.sys` (`drivers/pipausbc/`) | Routes SBU lines (`AUX`/`HPD`/Audio) and auto-syncs `PIPAUSBC_MODE` to peer `PS5169` via `modeSyncWorkItem` when `EnableAutoMode=1` |
+| **USB3 / DP-Alt Redriver** | `i2c17` (`QUP2 SE3 @ 0x0088C000`) addr `0x28` | `ACPI\PIPA5169` (`Parade PS5169`) | `pipausbc.sys` (`drivers/pipausbc/`) | Configures SuperSpeed USB3 & DisplayPort Alt-Mode lanes, preserves `savedMode` + customized EQ regs (`0x50..0x5E`) across `PipaUsbcD0Exit` (`PS5169_MODE_SAFE`) / `D0Entry` resume |
 | **Dual-Role USB 3.0 Controller** | `0x0A600000` (DWC3) | `ACPI\QCOM2597` / `QCOM2598` (`URS0`, `_CID QCOMFFE1`) | `urssynopsys.inf` + `qcursext.inf` + `QcXhciFilter8250` + `qcusbfn8250` + `QcUsbFnSsFilter8250` | Switches USB Host (OTG) and USB Device (MTP/ADB/Serial) roles |
 | **Clocks & Power Rails** | `PEP0` | `ACPI\QCOM2519` | `qcpep8250` (`qcpep.sys`) | Keeps `QUP2 SE1..3` & `usb30_prim_gdsc` alive and actively votes `PPP_RESOURCE_ID_LDO2_A` (`3.1 V`) when `UsbTypecKeepOn=1` |
 
@@ -29,13 +29,14 @@ This guide explains how to deploy, configure, and test the **battery subsystem (
    Ensure the UEFI image includes:
    `--pipa-qup --pipa-i2c15 --pipa-battery --pipa-typec` (all enabled in `.github/workflows/build-uefi.yml`).
    > **Important:** `Drivers\SOC\I2C\qci2c8250.inf` requires those DSDT patches so it does not probe unused MTP buses and cause an SError/CPU hang (`0x101`).
-2. **Charge Pump Safety (`bq2597x` / `sc8551`)**:
-   - `pipabatt.sys` starts **by default in read/monitor-only mode (`EnableFastChargePump = 0`)**.
+2. **Charge Pump Safety, Watchdog & Thermal Cutback (`bq2597x` / `sc8551`)**:
+   - `pipabatt.sys` starts **by default in read/monitor-only mode (`EnableFastChargePump = 0`)** with the hardware watchdog disabled.
    - Hardware protection thresholds remain locked to `sm8250-xiaomi-pipa-pipamainline.dts`:
      * `BAT OVP = 4550 mV` (`Alarm = 4525 mV`)
      * `BUS OVP = 12000 mV` (`Alarm = 11000 mV`)
      * `BUS OCP = 3800 mA` (`Alarm = 3500 mA`)
      * `Die Thermal = 145 C`, `AC OVP = 14 V`
+   - When the pump is enabled (`EnableFastChargePump = 1` or `IOCTL_PIPABATT_SET_PUMP(1)`), `pipabatt.sys` activates the **30 s hardware watchdog** (`BQ_CTL_WATCHDOG_30S` in `BQ_REG_CONTROL` `0x0B`, clamping `PollIntervalMs` to `100..10000` ms) and pets it each poll so a system hang drops the pump cleanly within 30 s, and automatically executes a **safety cutback** (`PipaBattSetPumpLocked(FALSE)`) if `DieTempCx10 >= 850` (`85.0 C`) or `VbatMv >= 4450` (`4.45 V`).
    - **Do not enable `EnableFastChargePump = 1`** until normal `PM8150B` (`Win32_Battery`) charging and `pipabatt` telemetry (`BattVbusMv`, `BattVbatMv`, `BattDieTempCx10`, `ChgFaultFlags = 0`) are verified stable.
 3. **Warning regarding `qcusbcucsi8250.inf` (`UCSI`)**:
    - **Never install** `Drivers\USB\UCSI\qcusbcucsi8250.inf`! It binds to `ACPI\QCOM25A9` (`HID_UCS0`), which is disabled on `pipa`. Instead, `pipa` uses `PTCC` (`QCOM2582`) + `qcusbctcpm8250.inf` (`QCOM257D`).
@@ -150,11 +151,11 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
 Run `C:\woa_pipa_check\dump_typec_battery.cmd` as Administrator (or inspect auto-run output):
 1. **Battery (`win32_battery.txt` & `pnp_battery.txt`)**:
    - Taskbar battery icon and `Win32_Battery` show a single live battery device with percentage and charge/discharge state.
-   - Default `pipafg` mode: `PIPA\PM8150B_BATT` (`pipafg.sys`) reports `Started` with `qcfgbcl` (`QCOM257F`) and `qcADC` (`QCOM2512`), without duplicate `qcbattmngr`/`qcbattminiclass`.
+   - Default `pipafg` mode: `PIPA\PM8150B_BATT` (`pipafg.sys`) reports `Started` with `qcfgbcl` (`QCOM257F`) and `qcADC` (`QCOM2512`), without duplicate `qcbattmngr`/`qcbattminiclass`; polls SPMI at `PASSIVE_LEVEL` (`BattSampleWork`), caches SID 2 APIDs, notifies on `>= 0.5%` SoC or `SetStatusNotify` threshold crossings, and suspends/resumes cleanly (`BattD0Exit`/`BattD0Entry`).
    - Alternative `kona` mode (`-BatteryDriver kona` / `--battery-driver kona`): `QCOM2531` (`qcbattmngr`), `QCOM252D` (`qcbattminiclass`), `QCOM257F` (`qcfgbcl`), and `QCOM2512` (`qcADC`) report `Started`, with `pipapwr\DisableBatteryChild=1`.
 2. **Charge Pump Monitor (`reg_pipabatt.txt`)**:
-   - `pipabatt` detects `BQ25970` (`0x08`) or `SC8551` (`0x02`/`0x01`) at `i2c16:0x66`, reporting `BattVbusMv`, `BattVbatMv`, `BattDieTempCx10` with `ChgPumpEnabled = 0` and `ChgFaultFlags = 0`.
+   - `pipabatt` detects `BQ25970` (`0x08`) or `SC8551` (`0x02`/`0x01`) at `i2c16:0x66`, reporting `BattVbusMv`, `BattVbatMv`, `BattDieTempCx10` with `ChgPumpEnabled = 0` and `ChgFaultFlags = 0` (`PollIntervalMs` `100..60000` monitor-only, `100..10000` with 30 s watchdog + `85.0 C` / `4.45 V` cutback when pump active).
 3. **Type-C, OTG & DP Alt-Mode (`reg_pipausbc.txt` & `pnp_usbdevice.txt`)**:
-   - `pipausbc` detects `FSA04480` (`i2c15:0x42`) and `PIPA5169` (`i2c17:0x28`) cleanly.
+   - `pipausbc` detects `FSA04480` (`i2c15:0x42`) and `PIPA5169` (`i2c17:0x28`), auto-syncing `PS5169` lanes on `FSA4480` orientation/mode updates when `EnableAutoMode=1` (`AllowRegWrite=1`), and preserving `PS5169` `savedMode` + customized EQ registers (`0x50, 0x51, 0x52, 0x54, 0x5D, 0x5E`) across D0 exit (`PS5169_MODE_SAFE` `0x80`) and resume.
    - `QCOM2582` (`qcpmictcc`), `QCOM257D` (`qcusbctcpm`), `QCOM2597` (`URS0` + `qcursext`) report `Started`.
    - Functional test: plug in a USB-C flash drive (OTG Host), connect cable to a PC (USB Device), and attach an external USB-C -> HDMI/DP display (DisplayPort Alt-Mode via `PS5169` + `FSA4480` + `UCP0`).

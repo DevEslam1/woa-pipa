@@ -79,6 +79,16 @@
 #define PS5169_MODE_USB_DP_2LANE_FLIP   ((UCHAR)0xF0u) /* USB3 + DP 2-Lane Flip */
 #define PS5169_MODE_DP_4LANE_NORM       ((UCHAR)0xA0u) /* DP 4-Lane Normal */
 #define PS5169_MODE_DP_4LANE_FLIP       ((UCHAR)0xB0u) /* DP 4-Lane Flip */
+#define PS5169_EQ_REG_COUNT             6u
+
+static const UCHAR g_Ps5169EqRegs[PS5169_EQ_REG_COUNT] = {
+    PS5169_REG_EQ0,
+    PS5169_REG_EQ1,
+    PS5169_REG_EQ2,
+    PS5169_REG_EQ4,
+    PS5169_REG_EQ_DP0,
+    PS5169_REG_EQ_DP1
+};
 
 static const GUID PIPAUSBC_GUID_DEVINTERFACE = GUID_DEVINTERFACE_PIPA_USBC_INIT;
 
@@ -93,30 +103,47 @@ typedef struct _SPB_SEQ2 {
 } SPB_SEQ2;
 
 typedef struct _DEV_CTX {
+    WDFDEVICE device;
     PIPAUSBC_CHIP_KIND chipKind;
     LARGE_INTEGER conn;
     BOOLEAN haveConn;
     WDFIOTARGET spb;
     WDFWAITLOCK lock;
     WDFWORKITEM notifyWorkItem;
+    WDFWORKITEM modeSyncWorkItem;
     ACPI_INTERFACE_STANDARD2 acpiIf;
     BOOLEAN acpiIfAcquired;
     BOOLEAN acpiNotifyRegistered;
     LONG volatile pendingNotifyCode;
     LONG volatile notifyPending;
+    LONG volatile pendingSyncMode;
+    LONG volatile modeSyncPending;
+    LONG volatile peerActive;
     ULONG notifyCount;
     ULONG lastNotifyCode;
     ULONG chipId;
     ULONG readOkMask;
     PIPAUSBC_MODE currentMode;
+    PIPAUSBC_MODE savedMode;
     ULONG enableAutoMode;
     ULONG allowRegWrite;
     NTSTATUS lastError;
     BOOLEAN hwReady;
+    BOOLEAN inD0;
     BOOLEAN modeInitialized;
+    BOOLEAN hasSavedSuspendState;
+    BOOLEAN pendingPeerSync;
+    UCHAR savedEqRegs[PS5169_EQ_REG_COUNT];
+    UCHAR savedEqValidMask;
+    UCHAR eqCustomizedMask;
     UCHAR regsSnapshot[8];
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
+
+/* Static peer registry linking FSA4480 and PS5169 instances (spinlock guards pointer/ref copy only). */
+static KSPIN_LOCK g_PeerLock;
+static PDEV_CTX g_FsaPeer = NULL;
+static PDEV_CTX g_PsPeer = NULL;
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD PipaUsbcDeviceAdd;
@@ -124,8 +151,10 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP PipaUsbcDeviceCleanup;
 EVT_WDF_DEVICE_PREPARE_HARDWARE PipaUsbcPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE PipaUsbcReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY PipaUsbcD0Entry;
+EVT_WDF_DEVICE_D0_EXIT PipaUsbcD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL PipaUsbcEvtIoDeviceControl;
 EVT_WDF_WORKITEM PipaUsbcNotifyWorkItem;
+EVT_WDF_WORKITEM PipaUsbcModeSyncWorkItem;
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static VOID PipaUsbcAcpiNotifyCallback(
@@ -564,6 +593,188 @@ static PIPAUSBC_MODE PipaInferPs5169Mode(_In_ UCHAR reg40)
     }
 }
 
+static PIPAUSBC_MODE PipaInferFsa4480Mode(
+    _In_ UCHAR r04,
+    _In_ UCHAR r05,
+    _In_ ULONG readOkMask,
+    _In_ BOOLEAN allowSafe
+)
+{
+    if ((readOkMask & 0x06u) != 0x06u) {
+        return PIPAUSBC_MODE_USB_NORMAL;
+    }
+    if ((r04 & (FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC | FSA4480_ENABLE_AGND)) != 0u) {
+        return PIPAUSBC_MODE_AUDIO_ACCESSORY;
+    }
+    if ((r04 & FSA4480_ENABLE_SBU) == FSA4480_ENABLE_SBU) {
+        return ((r05 & FSA4480_SEL_SBU_REVERSE) != 0u)
+            ? PIPAUSBC_MODE_USB_DP_2LANE_FLIP
+            : PIPAUSBC_MODE_USB_DP_2LANE_NORMAL;
+    }
+    if (allowSafe && (r04 & FSA4480_ENABLE_USB) == 0u) {
+        return PIPAUSBC_MODE_SAFE;
+    }
+    return PIPAUSBC_MODE_USB_NORMAL;
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID PipaSavePs5169EqRegsLocked(_Inout_ PDEV_CTX c)
+{
+    ULONG i;
+    UCHAR val;
+    NTSTATUS st;
+
+    if (c->chipKind != PIPAUSBC_CHIP_PS5169 || !c->hwReady || c->spb == NULL) {
+        return;
+    }
+
+    for (i = 0; i < PS5169_EQ_REG_COUNT; i++) {
+        UCHAR bit = (UCHAR)(1u << i);
+        val = 0u;
+        st = PipaSpbReadReg(c, g_Ps5169EqRegs[i], &val);
+        if (NT_SUCCESS(st)) {
+            if (val != 0u || (c->eqCustomizedMask & bit) != 0u) {
+                c->savedEqRegs[i] = val;
+                c->savedEqValidMask |= bit;
+            } else {
+                c->savedEqRegs[i] = 0u;
+                c->savedEqValidMask &= (UCHAR)(~bit);
+            }
+        }
+    }
+}
+
+/* Caller holds c->lock at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS PipaRestorePs5169EqRegsLocked(_Inout_ PDEV_CTX c)
+{
+    ULONG i;
+    NTSTATUS firstErr = STATUS_SUCCESS;
+    NTSTATUS st;
+    UCHAR cur;
+
+    if (c->chipKind != PIPAUSBC_CHIP_PS5169 || !c->hwReady || c->spb == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    for (i = 0; i < PS5169_EQ_REG_COUNT; i++) {
+        UCHAR bit = (UCHAR)(1u << i);
+        if ((c->savedEqValidMask & bit) == 0u) {
+            continue;
+        }
+        if (c->savedEqRegs[i] == 0u && (c->eqCustomizedMask & bit) == 0u) {
+            continue;
+        }
+
+        cur = 0u;
+        if (!NT_SUCCESS(PipaSpbReadReg(c, g_Ps5169EqRegs[i], &cur)) || cur != c->savedEqRegs[i]) {
+            st = PipaSpbWriteReg(c, g_Ps5169EqRegs[i], c->savedEqRegs[i]);
+            if (!NT_SUCCESS(st) && NT_SUCCESS(firstErr)) {
+                firstErr = st;
+            }
+        }
+    }
+
+    return firstErr;
+}
+
+static VOID PipaUsbcRegisterPeer(_In_ PDEV_CTX c)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_PeerLock, &oldIrql);
+    (VOID)InterlockedExchange(&c->peerActive, 1);
+    if (c->chipKind == PIPAUSBC_CHIP_FSA4480) {
+        g_FsaPeer = c;
+    } else if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
+        g_PsPeer = c;
+    }
+    KeReleaseSpinLock(&g_PeerLock, oldIrql);
+}
+
+static VOID PipaUsbcUnregisterPeer(_In_ PDEV_CTX c)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_PeerLock, &oldIrql);
+    (VOID)InterlockedExchange(&c->peerActive, 0);
+    if (g_FsaPeer == c) {
+        g_FsaPeer = NULL;
+    }
+    if (g_PsPeer == c) {
+        g_PsPeer = NULL;
+    }
+    KeReleaseSpinLock(&g_PeerLock, oldIrql);
+}
+
+/* Caller holds no locks and runs at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID PipaUsbcSignalPeerModeSync(_In_ PIPAUSBC_MODE mode)
+{
+    KIRQL oldIrql;
+    WDFDEVICE peerDev = NULL;
+    PDEV_CTX peer;
+
+    if ((ULONG)mode >= (ULONG)PIPAUSBC_MODE_MAX) {
+        return;
+    }
+
+    KeAcquireSpinLock(&g_PeerLock, &oldIrql);
+    peer = g_PsPeer;
+    if (peer != NULL &&
+        InterlockedCompareExchange(&peer->peerActive, 0, 0) != 0 &&
+        peer->device != NULL &&
+        peer->modeSyncWorkItem != NULL) {
+        peerDev = peer->device;
+        WdfObjectReference(peerDev);
+    }
+    KeReleaseSpinLock(&g_PeerLock, oldIrql);
+
+    if (peerDev != NULL) {
+        peer = GetCtx(peerDev);
+        (VOID)InterlockedExchange(&peer->pendingSyncMode, (LONG)mode);
+        (VOID)InterlockedExchange(&peer->modeSyncPending, 1);
+        WdfWorkItemEnqueue(peer->modeSyncWorkItem);
+        WdfObjectDereference(peerDev);
+    }
+}
+
+/* Caller holds no locks and runs at PASSIVE_LEVEL. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static BOOLEAN PipaUsbcQueryFsaPeerMode(_Out_ PIPAUSBC_MODE *modeOut)
+{
+    KIRQL oldIrql;
+    WDFDEVICE peerDev = NULL;
+    PDEV_CTX peer;
+    BOOLEAN haveMode = FALSE;
+
+    *modeOut = PIPAUSBC_MODE_USB_NORMAL;
+
+    KeAcquireSpinLock(&g_PeerLock, &oldIrql);
+    peer = g_FsaPeer;
+    if (peer != NULL &&
+        InterlockedCompareExchange(&peer->peerActive, 0, 0) != 0 &&
+        peer->device != NULL) {
+        peerDev = peer->device;
+        WdfObjectReference(peerDev);
+    }
+    KeReleaseSpinLock(&g_PeerLock, oldIrql);
+
+    if (peerDev != NULL) {
+        peer = GetCtx(peerDev);
+        WdfWaitLockAcquire(peer->lock, NULL);
+        if (peer->modeInitialized && (ULONG)peer->currentMode < (ULONG)PIPAUSBC_MODE_MAX) {
+            *modeOut = peer->currentMode;
+            haveMode = TRUE;
+        }
+        WdfWaitLockRelease(peer->lock);
+        WdfObjectDereference(peerDev);
+    }
+
+    return haveMode;
+}
+
 /* Caller holds c->lock at PASSIVE_LEVEL. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS PipaApplyModeLocked(_In_ PDEV_CTX c, _In_ PIPAUSBC_MODE mode)
@@ -734,13 +945,59 @@ static VOID PipaUsbcAcpiNotifyCallback(
 }
 
 _Use_decl_annotations_
+VOID PipaUsbcModeSyncWorkItem(WDFWORKITEM workItem)
+{
+    WDFDEVICE dev = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    PDEV_CTX c = GetCtx(dev);
+    PIPAUSBC_MODE targetMode;
+    NTSTATUS st = STATUS_SUCCESS;
+    BOOLEAN applied = FALSE;
+    BOOLEAN autoEnabled = FALSE;
+
+    if (InterlockedExchange(&c->modeSyncPending, 0) == 0) {
+        return;
+    }
+    targetMode = (PIPAUSBC_MODE)InterlockedCompareExchange(&c->pendingSyncMode, 0, 0);
+    if ((ULONG)targetMode >= (ULONG)PIPAUSBC_MODE_MAX) {
+        return;
+    }
+
+    WdfWaitLockAcquire(c->lock, NULL);
+    if (c->chipKind == PIPAUSBC_CHIP_PS5169 && c->enableAutoMode != 0u) {
+        autoEnabled = TRUE;
+        if (!c->inD0 || !c->hwReady || c->spb == NULL) {
+            c->currentMode = targetMode;
+            c->modeInitialized = TRUE;
+            if (c->hasSavedSuspendState) {
+                c->savedMode = targetMode;
+            }
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            st = PipaApplyModeLocked(c, targetMode);
+            applied = TRUE;
+        }
+    }
+    WdfWaitLockRelease(c->lock);
+
+    if (applied) {
+        PipaFlushStateToRegistry(dev, c);
+    }
+    if (autoEnabled) {
+        LOG("peer modeSync target=%lu (%ws) applied=%u st=0x%08X",
+            (ULONG)targetMode, PipaModeName(targetMode), (unsigned int)applied, st);
+    }
+}
+
+_Use_decl_annotations_
 VOID PipaUsbcNotifyWorkItem(WDFWORKITEM workItem)
 {
     WDFDEVICE dev = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
     PDEV_CTX c = GetCtx(dev);
     ULONG code;
     PIPAUSBC_MODE targetMode = PIPAUSBC_MODE_USB_NORMAL;
+    PIPAUSBC_MODE syncMode = PIPAUSBC_MODE_USB_NORMAL;
     BOOLEAN mapped;
+    BOOLEAN syncPeer = FALSE;
     NTSTATUS st = STATUS_SUCCESS;
 
     if (InterlockedExchange(&c->notifyPending, 0) == 0) {
@@ -752,18 +1009,30 @@ VOID PipaUsbcNotifyWorkItem(WDFWORKITEM workItem)
     WdfWaitLockAcquire(c->lock, NULL);
     c->notifyCount++;
     c->lastNotifyCode = code;
-    if (c->hwReady && c->spb) {
-        if (c->enableAutoMode != 0 && c->chipKind == PIPAUSBC_CHIP_FSA4480 && mapped) {
+    if (c->hwReady && c->spb && c->inD0) {
+        if (c->enableAutoMode != 0u && c->chipKind == PIPAUSBC_CHIP_FSA4480 && mapped) {
             st = PipaApplyModeLocked(c, targetMode);
+            if (NT_SUCCESS(st)) {
+                syncMode = c->currentMode;
+                syncPeer = TRUE;
+            }
         } else {
             st = PipaRefreshSnapshotLocked(c);
         }
     } else {
+        if (c->enableAutoMode != 0u && c->chipKind == PIPAUSBC_CHIP_FSA4480 && mapped) {
+            c->currentMode = targetMode;
+            c->modeInitialized = TRUE;
+            c->pendingPeerSync = TRUE;
+        }
         st = STATUS_DEVICE_NOT_READY;
     }
     WdfWaitLockRelease(c->lock);
 
     PipaFlushStateToRegistry(dev, c);
+    if (syncPeer) {
+        PipaUsbcSignalPeerModeSync(syncMode);
+    }
     LOG("ACPI notify 0x%02lX mapped=%u mode=%lu st=0x%08X",
         code, (unsigned int)mapped, (ULONG)targetMode, st);
 }
@@ -773,6 +1042,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
 {
     WDF_DRIVER_CONFIG cfg;
 
+    KeInitializeSpinLock(&g_PeerLock);
     WDF_DRIVER_CONFIG_INIT(&cfg, PipaUsbcDeviceAdd);
     return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }
@@ -803,6 +1073,7 @@ NTSTATUS PipaUsbcDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     pnp.EvtDevicePrepareHardware = PipaUsbcPrepareHardware;
     pnp.EvtDeviceReleaseHardware = PipaUsbcReleaseHardware;
     pnp.EvtDeviceD0Entry = PipaUsbcD0Entry;
+    pnp.EvtDeviceD0Exit = PipaUsbcD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, DEV_CTX);
@@ -814,8 +1085,10 @@ NTSTATUS PipaUsbcDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     }
 
     c = GetCtx(dev);
+    c->device = dev;
     c->chipKind = PipaIdentifyChip(dev);
     c->currentMode = PIPAUSBC_MODE_USB_NORMAL;
+    c->savedMode = PIPAUSBC_MODE_USB_NORMAL;
     c->lastNotifyCode = PIPAUSBC_NO_NOTIFY;
     c->enableAutoMode = 1u;
     c->allowRegWrite = 1u;
@@ -835,7 +1108,17 @@ NTSTATUS PipaUsbcDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     wiAttrs.ParentObject = dev;
     st = WdfWorkItemCreate(&wiCfg, &wiAttrs, &c->notifyWorkItem);
     if (!NT_SUCCESS(st)) {
-        LOG("WdfWorkItemCreate failed st=0x%08X", st);
+        LOG("WdfWorkItemCreate(notify) failed st=0x%08X", st);
+        return st;
+    }
+
+    WDF_WORKITEM_CONFIG_INIT(&wiCfg, PipaUsbcModeSyncWorkItem);
+    wiCfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+    wiAttrs.ParentObject = dev;
+    st = WdfWorkItemCreate(&wiCfg, &wiAttrs, &c->modeSyncWorkItem);
+    if (!NT_SUCCESS(st)) {
+        LOG("WdfWorkItemCreate(modeSync) failed st=0x%08X", st);
         return st;
     }
 
@@ -881,6 +1164,8 @@ VOID PipaUsbcDeviceCleanup(WDFOBJECT obj)
 {
     WDFDEVICE dev = (WDFDEVICE)obj;
     PDEV_CTX c = GetCtx(dev);
+
+    PipaUsbcUnregisterPeer(c);
 
     if (c->acpiNotifyRegistered && c->acpiIf.UnregisterForDeviceNotifications != NULL) {
         c->acpiIf.UnregisterForDeviceNotifications(c->acpiIf.Context);
@@ -1003,6 +1288,7 @@ NTSTATUS PipaUsbcPrepareHardware(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST x
         }
     }
 
+    PipaUsbcRegisterPeer(c);
     return STATUS_SUCCESS;
 }
 
@@ -1013,6 +1299,8 @@ NTSTATUS PipaUsbcReleaseHardware(WDFDEVICE dev, WDFCMRESLIST xl)
     WDFIOTARGET spb;
 
     UNREFERENCED_PARAMETER(xl);
+
+    PipaUsbcUnregisterPeer(c);
 
     if (c->acpiNotifyRegistered && c->acpiIf.UnregisterForDeviceNotifications != NULL) {
         c->acpiIf.UnregisterForDeviceNotifications(c->acpiIf.Context);
@@ -1026,9 +1314,13 @@ NTSTATUS PipaUsbcReleaseHardware(WDFDEVICE dev, WDFCMRESLIST xl)
     if (c->notifyWorkItem != NULL) {
         WdfWorkItemFlush(c->notifyWorkItem);
     }
+    if (c->modeSyncWorkItem != NULL) {
+        WdfWorkItemFlush(c->modeSyncWorkItem);
+    }
 
     WdfWaitLockAcquire(c->lock, NULL);
     c->hwReady = FALSE;
+    c->inD0 = FALSE;
     spb = c->spb;
     c->spb = NULL;
     WdfWaitLockRelease(c->lock);
@@ -1046,8 +1338,14 @@ NTSTATUS PipaUsbcD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 {
     PDEV_CTX c = GetCtx(dev);
     NTSTATUS snapSt;
+    NTSTATUS eqSt = STATUS_SUCCESS;
     NTSTATUS applySt = STATUS_SUCCESS;
     PIPAUSBC_MODE initMode = PIPAUSBC_MODE_USB_NORMAL;
+    PIPAUSBC_MODE peerMode = PIPAUSBC_MODE_USB_NORMAL;
+    PIPAUSBC_MODE syncMode = PIPAUSBC_MODE_USB_NORMAL;
+    BOOLEAN havePeerMode = FALSE;
+    BOOLEAN wasInitialized;
+    BOOLEAN syncPeer = FALSE;
     PIPAUSBC_CHIP_KIND kind;
     ULONG chipId;
     ULONG modeVal;
@@ -1055,34 +1353,63 @@ NTSTATUS PipaUsbcD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 
     UNREFERENCED_PARAMETER(prev);
 
-    WdfWaitLockAcquire(c->lock, NULL);
-
-    snapSt = PipaRefreshSnapshotLocked(c);
-    if (!c->modeInitialized) {
-        if (c->chipKind == PIPAUSBC_CHIP_FSA4480) {
-            UCHAR r04 = c->regsSnapshot[1];
-            UCHAR r05 = c->regsSnapshot[2];
-            if ((c->readOkMask & 0x06u) == 0x06u && (r04 & FSA4480_ENABLE_SBU) == FSA4480_ENABLE_SBU) {
-                initMode = ((r05 & FSA4480_SEL_SBU_REVERSE) != 0u)
-                    ? PIPAUSBC_MODE_USB_DP_2LANE_FLIP
-                    : PIPAUSBC_MODE_USB_DP_2LANE_NORMAL;
-            } else {
-                initMode = PIPAUSBC_MODE_USB_NORMAL;
-            }
-        } else if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
-            if ((c->readOkMask & (1u << 3)) != 0u) {
-                initMode = PipaInferPs5169Mode(c->regsSnapshot[3]);
-            } else {
-                initMode = PIPAUSBC_MODE_USB_NORMAL;
-            }
-        }
-
-        c->currentMode = initMode;
-        c->modeInitialized = TRUE;
+    if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
+        havePeerMode = PipaUsbcQueryFsaPeerMode(&peerMode);
     }
 
-    if (c->enableAutoMode != 0u && NT_SUCCESS(snapSt)) {
-        applySt = PipaApplyModeLocked(c, c->currentMode);
+    WdfWaitLockAcquire(c->lock, NULL);
+
+    c->inD0 = TRUE;
+    wasInitialized = c->modeInitialized;
+    snapSt = PipaRefreshSnapshotLocked(c);
+
+    if (c->chipKind == PIPAUSBC_CHIP_PS5169 && c->hasSavedSuspendState) {
+        c->currentMode = c->savedMode;
+        c->modeInitialized = TRUE;
+        c->hasSavedSuspendState = FALSE;
+        if (c->hwReady && c->spb != NULL) {
+            eqSt = PipaRestorePs5169EqRegsLocked(c);
+            applySt = PipaApplyModeLocked(c, c->currentMode);
+        } else {
+            applySt = STATUS_DEVICE_NOT_READY;
+        }
+        if (!NT_SUCCESS(eqSt) && NT_SUCCESS(applySt)) {
+            c->lastError = eqSt;
+        }
+    } else {
+        if (!c->modeInitialized) {
+            if (c->chipKind == PIPAUSBC_CHIP_FSA4480) {
+                initMode = PipaInferFsa4480Mode(
+                    c->regsSnapshot[1],
+                    c->regsSnapshot[2],
+                    c->readOkMask,
+                    FALSE);
+            } else if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
+                if (c->enableAutoMode != 0u && havePeerMode) {
+                    initMode = peerMode;
+                } else if ((c->readOkMask & (1u << 3)) != 0u) {
+                    initMode = PipaInferPs5169Mode(c->regsSnapshot[3]);
+                } else {
+                    initMode = PIPAUSBC_MODE_USB_NORMAL;
+                }
+            }
+
+            c->currentMode = initMode;
+            c->modeInitialized = TRUE;
+        }
+
+        if (c->enableAutoMode != 0u && NT_SUCCESS(snapSt)) {
+            applySt = PipaApplyModeLocked(c, c->currentMode);
+        }
+
+        if (c->chipKind == PIPAUSBC_CHIP_FSA4480 &&
+            c->enableAutoMode != 0u &&
+            c->modeInitialized &&
+            (!wasInitialized || c->pendingPeerSync)) {
+            c->pendingPeerSync = FALSE;
+            syncMode = c->currentMode;
+            syncPeer = TRUE;
+        }
     }
 
     kind = c->chipKind;
@@ -1093,16 +1420,64 @@ NTSTATUS PipaUsbcD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     WdfWaitLockRelease(c->lock);
 
     PipaFlushStateToRegistry(dev, c);
+    if (syncPeer) {
+        PipaUsbcSignalPeerModeSync(syncMode);
+    }
 
-    LOG("D0Entry chip=%ws id=0x%04lX mode=%lu okmask=0x%02lX snapSt=0x%08X applySt=0x%08X",
+    LOG("D0Entry chip=%ws id=0x%04lX mode=%lu okmask=0x%02lX snapSt=0x%08X eqSt=0x%08X applySt=0x%08X",
         PipaChipName(kind),
         chipId,
         modeVal,
         okMask,
         snapSt,
+        eqSt,
         applySt);
 
     return STATUS_SUCCESS; /* never fail start on transient I2C errors so diagnostics stay readable */
+}
+
+_Use_decl_annotations_
+NTSTATUS PipaUsbcD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState)
+{
+    PDEV_CTX c = GetCtx(dev);
+    PIPAUSBC_CHIP_KIND kind;
+    PIPAUSBC_MODE savedMode;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(c->lock, NULL);
+    c->inD0 = FALSE;
+    kind = c->chipKind;
+    if (kind == PIPAUSBC_CHIP_PS5169 && c->hwReady && c->spb != NULL) {
+        if (!c->modeInitialized) {
+            UCHAR cur40 = 0u;
+            if (NT_SUCCESS(PipaSpbReadReg(c, PS5169_REG_MODE, &cur40))) {
+                c->currentMode = PipaInferPs5169Mode(cur40);
+            }
+            c->modeInitialized = TRUE;
+        }
+        c->savedMode = c->currentMode;
+        c->hasSavedSuspendState = TRUE;
+        PipaSavePs5169EqRegsLocked(c);
+        st = PipaSpbWriteReg(c, PS5169_REG_MODE, PS5169_MODE_SAFE);
+        c->lastError = st;
+    }
+    savedMode = c->savedMode;
+    WdfWaitLockRelease(c->lock);
+
+    if (c->notifyWorkItem != NULL) {
+        WdfWorkItemFlush(c->notifyWorkItem);
+    }
+    if (c->modeSyncWorkItem != NULL) {
+        WdfWorkItemFlush(c->modeSyncWorkItem);
+    }
+
+    LOG("D0Exit chip=%ws target=%d savedMode=%lu st=0x%08X",
+        PipaChipName(kind),
+        (int)targetState,
+        (ULONG)savedMode,
+        st);
+
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -1162,6 +1537,8 @@ VOID PipaUsbcEvtIoDeviceControl(
         PVOID inBuf = NULL;
         size_t inLen = 0;
         ULONG want;
+        BOOLEAN syncPeer = FALSE;
+        PIPAUSBC_MODE syncMode = PIPAUSBC_MODE_USB_NORMAL;
 
         st = WdfRequestRetrieveInputBuffer(request, sizeof(ULONG), &inBuf, &inLen);
         if (!NT_SUCCESS(st) || inLen < sizeof(ULONG)) {
@@ -1179,10 +1556,17 @@ VOID PipaUsbcEvtIoDeviceControl(
 
         WdfWaitLockAcquire(c->lock, NULL);
         st = PipaApplyModeLocked(c, (PIPAUSBC_MODE)want);
+        if (NT_SUCCESS(st) && c->chipKind == PIPAUSBC_CHIP_FSA4480 && c->enableAutoMode != 0u) {
+            syncMode = c->currentMode;
+            syncPeer = TRUE;
+        }
         WdfWaitLockRelease(c->lock);
 
         if (NT_SUCCESS(st)) {
             PipaFlushStateToRegistry(dev, c);
+            if (syncPeer) {
+                PipaUsbcSignalPeerModeSync(syncMode);
+            }
         } else {
             LOG("IOCTL set mode=%lu failed st=0x%08X", want, st);
         }
@@ -1238,6 +1622,8 @@ VOID PipaUsbcEvtIoDeviceControl(
         PVOID inBuf = NULL;
         size_t inLen = 0;
         PIPAUSBC_REG_IO req;
+        BOOLEAN syncPeer = FALSE;
+        PIPAUSBC_MODE syncMode = PIPAUSBC_MODE_USB_NORMAL;
 
         st = WdfRequestRetrieveInputBuffer(request, sizeof(PIPAUSBC_REG_IO), &inBuf, &inLen);
         if (!NT_SUCCESS(st) || inLen < sizeof(PIPAUSBC_REG_IO)) {
@@ -1258,12 +1644,46 @@ VOID PipaUsbcEvtIoDeviceControl(
             c->lastError = st;
             if (NT_SUCCESS(st)) {
                 (VOID)PipaRefreshSnapshotLocked(c);
+                if (c->chipKind == PIPAUSBC_CHIP_PS5169) {
+                    if (req.Reg == PS5169_REG_MODE) {
+                        c->currentMode = (req.Value == PS5169_MODE_SAFE)
+                            ? PIPAUSBC_MODE_SAFE
+                            : PipaInferPs5169Mode(req.Value);
+                        c->modeInitialized = TRUE;
+                    } else {
+                        ULONG eqIdx;
+                        for (eqIdx = 0; eqIdx < PS5169_EQ_REG_COUNT; eqIdx++) {
+                            if (req.Reg == g_Ps5169EqRegs[eqIdx]) {
+                                UCHAR bit = (UCHAR)(1u << eqIdx);
+                                c->savedEqRegs[eqIdx] = req.Value;
+                                c->eqCustomizedMask |= bit;
+                                c->savedEqValidMask |= bit;
+                                break;
+                            }
+                        }
+                    }
+                } else if (c->chipKind == PIPAUSBC_CHIP_FSA4480 && c->enableAutoMode != 0u) {
+                    if (req.Reg == FSA4480_REG_SWITCH_SETTINGS ||
+                        req.Reg == FSA4480_REG_SWITCH_SELECT) {
+                        c->currentMode = PipaInferFsa4480Mode(
+                            c->regsSnapshot[1],
+                            c->regsSnapshot[2],
+                            c->readOkMask,
+                            TRUE);
+                        c->modeInitialized = TRUE;
+                        syncMode = c->currentMode;
+                        syncPeer = TRUE;
+                    }
+                }
             }
         }
         WdfWaitLockRelease(c->lock);
 
         if (NT_SUCCESS(st)) {
             PipaFlushStateToRegistry(dev, c);
+            if (syncPeer) {
+                PipaUsbcSignalPeerModeSync(syncMode);
+            }
         } else {
             LOG("IOCTL write reg=0x%02X val=0x%02X failed st=0x%08X",
                 (unsigned int)req.Reg, (unsigned int)req.Value, st);

@@ -22,18 +22,8 @@
 #define DESIGN_MV     3870      /* nominal */
 #define POLL_MS       15000
 
-typedef struct _BATT_CTX {
-    WDFDEVICE dev;
-    PVOID     classHandle;
-    PUCHAR    core, obs;
-    WDFTIMER  timer;
-    WDFSPINLOCK lock;
-    ULONG     tag;
-    BOOLEAN   notifyArmed;
-    ULONG     ticks, ioctls;
-    WDFWORKITEM ifWork;
-} BATT_CTX, *PBATT_CTX;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BATT_CTX, BattCtx)
+#define SPMI_APID_UNCACHED (-2)
+#define SPMI_APID_MISSING  (-1)
 
 typedef struct _BATT_SAMPLE {
     BOOLEAN ok, online;
@@ -44,6 +34,27 @@ typedef struct _BATT_SAMPLE {
     UCHAR   chgState;      /* BATTERY_CHARGER_STATUS_1 [2:0] */
 } BATT_SAMPLE;
 
+typedef struct _BATT_CTX {
+    WDFDEVICE dev;
+    PVOID     classHandle;
+    PUCHAR    core, obs;
+    WDFTIMER  timer;
+    WDFWAITLOCK waitLock;
+    WDFSPINLOCK sampleLock;
+    ULONG     tag;
+    BOOLEAN   notifyArmed;
+    BATTERY_NOTIFY notify;
+    BOOLEAN   haveLastNotify;
+    LONG      active;
+    ULONG     ticks, ioctls;
+    WDFWORKITEM ifWork;
+    WDFWORKITEM sampleWork;
+    BATT_SAMPLE cachedSample;
+    BATT_SAMPLE lastNotifySample;
+    LONG      sid2Apid[256];
+} BATT_CTX, *PBATT_CTX;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BATT_CTX, BattCtx)
+
 static ULONG RR(PUCHAR b, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(b + o)); }
 static VOID  RW(PUCHAR b, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(b + o), v); }
 
@@ -53,14 +64,43 @@ static PUCHAR MapPhys(ULONGLONG pa, SIZE_T len)
     return (PUCHAR)MmMapIoSpaceEx(a, len, PAGE_READWRITE | PAGE_NOCACHE);
 }
 
-static LONG SpmiApid(PBATT_CTX c, USHORT ppid)
+static LONG SpmiApidScan(PBATT_CTX c, USHORT ppid)
 {
     ULONG n, v;
     for (n = 0; 0x900 + 4 * n < SPMI_CORE_SZ; n++) {
         v = RR(c->core, 0x900 + 4 * n);
         if (v && ((v >> 8) & 0xFFF) == ppid) return (LONG)n;
     }
-    return -1;
+    return SPMI_APID_MISSING;
+}
+
+static VOID CacheSid2Apids(PBATT_CTX c)
+{
+    static const UCHAR pages[] = { 0x40, 0x41, 0x42, 0x10, 0x13 };
+    ULONG i;
+    for (i = 0; i < RTL_NUMBER_OF(c->sid2Apid); i++) {
+        c->sid2Apid[i] = SPMI_APID_UNCACHED;
+    }
+    for (i = 0; i < RTL_NUMBER_OF(pages); i++) {
+        USHORT ppid = (USHORT)((2u << 8) | pages[i]);
+        c->sid2Apid[pages[i]] = SpmiApidScan(c, ppid);
+    }
+    LOG("cached SID 2 APIDs: 0x240=%ld 0x241=%ld 0x242=%ld 0x210=%ld 0x213=%ld",
+        c->sid2Apid[0x40], c->sid2Apid[0x41], c->sid2Apid[0x42], c->sid2Apid[0x10], c->sid2Apid[0x13]);
+}
+
+static LONG SpmiApid(PBATT_CTX c, USHORT ppid)
+{
+    if ((ppid >> 8) == 2u) {
+        LONG cached = c->sid2Apid[ppid & 0xFFu];
+        if (cached != SPMI_APID_UNCACHED) {
+            return cached;
+        }
+        cached = SpmiApidScan(c, ppid);
+        c->sid2Apid[ppid & 0xFFu] = cached;
+        return cached;
+    }
+    return SpmiApidScan(c, ppid);
 }
 
 static NTSTATUS SpmiRead(PBATT_CTX c, UCHAR sid, USHORT addr, UCHAR *buf, ULONG len)
@@ -77,13 +117,17 @@ static NTSTATUS SpmiRead(PBATT_CTX c, UCHAR sid, USHORT addr, UCHAR *buf, ULONG 
     return STATUS_SUCCESS;
 }
 
-static VOID Sample(PBATT_CTX c, BATT_SAMPLE *s)
+static VOID SampleHardwareLocked(PBATT_CTX c, BATT_SAMPLE *s)
 {
-    UCHAR b[4] = { 0 }; NTSTATUS st; ULONG raw;
+    UCHAR b[4] = { 0 };
+    NTSTATUS st = STATUS_IO_DEVICE_ERROR;
+    ULONG raw, r;
+
     RtlZeroMemory(s, sizeof(*s));
-    WdfSpinLockAcquire(c->lock);
-    {   ULONG r; st = STATUS_IO_DEVICE_ERROR;                 /* BATT_MONOTONIC_SOC; the bus is shared, retry */
-        for (r = 0; r < 5 && !NT_SUCCESS(st); r++) { if (r) KeStallExecutionProcessor(200); st = SpmiRead(c, 2, 0x4009, b, 2); } }
+    for (r = 0; r < 5 && !NT_SUCCESS(st); r++) {                 /* BATT_MONOTONIC_SOC; the bus is shared, retry */
+        if (r) KeStallExecutionProcessor(200);
+        st = SpmiRead(c, 2, 0x4009, b, 2);
+    }
     if (NT_SUCCESS(st)) {
         raw = b[0] < b[1] ? b[0] : b[1];
         s->socPermille = raw <= 1 ? 0 : ((raw - 1) * 1000 + 126) / 253;
@@ -100,7 +144,79 @@ static VOID Sample(PBATT_CTX c, BATT_SAMPLE *s)
         s->online = (b[0] & 0x10) != 0;
     if (NT_SUCCESS(SpmiRead(c, 2, 0x1006, b, 1)))
         s->chgState = b[0] & 7;
-    WdfSpinLockRelease(c->lock);
+}
+
+static VOID GetCachedSample(PBATT_CTX c, BATT_SAMPLE *s)
+{
+    WdfSpinLockAcquire(c->sampleLock);
+    *s = c->cachedSample;
+    WdfSpinLockRelease(c->sampleLock);
+}
+
+static VOID Sample(PBATT_CTX c, BATT_SAMPLE *s)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !c->core || !c->obs) {
+        GetCachedSample(c, s);
+        return;
+    }
+    WdfWaitLockAcquire(c->waitLock, NULL);
+    if (c->core && c->obs) {
+        SampleHardwareLocked(c, s);
+        WdfSpinLockAcquire(c->sampleLock);
+        c->cachedSample = *s;
+        WdfSpinLockRelease(c->sampleLock);
+    } else {
+        GetCachedSample(c, s);
+    }
+    WdfWaitLockRelease(c->waitLock);
+}
+
+static VOID FillBatteryStatus(const BATT_SAMPLE *s, PBATTERY_STATUS bs)
+{
+    RtlZeroMemory(bs, sizeof(*bs));
+    if (!s->ok) {
+        bs->Capacity = BATTERY_UNKNOWN_CAPACITY;
+        bs->Voltage = BATTERY_UNKNOWN_VOLTAGE;
+        bs->Rate = BATTERY_UNKNOWN_RATE;
+        return;
+    }
+    if (s->online) {
+        bs->PowerState = BATTERY_POWER_ON_LINE;
+        if (s->chgState <= 4 && s->mA < 0) bs->PowerState |= BATTERY_CHARGING;   /* trickle..taper and current flowing in */
+    } else {
+        bs->PowerState = BATTERY_DISCHARGING;
+    }
+    bs->Capacity = (ULONG)((ULONGLONG)s->socPermille * DESIGN_MWH / 1000);
+    bs->Voltage  = s->mV ? s->mV : BATTERY_UNKNOWN_VOLTAGE;
+    bs->Rate     = (LONG)(-(LONGLONG)s->mA * (LONGLONG)(s->mV ? s->mV : DESIGN_MV) / 1000);   /* mW, + = charging */
+}
+
+static BOOLEAN ShouldNotifyStatusChange(
+    const BATT_SAMPLE *prev,
+    const BATT_SAMPLE *cur,
+    BOOLEAN notifyArmed,
+    const BATTERY_NOTIFY *notify
+)
+{
+    ULONG socDiff;
+    BATTERY_STATUS curBs;
+
+    if (prev->ok != cur->ok) return TRUE;
+    if (prev->online != cur->online) return TRUE;
+    if (prev->chgState != cur->chgState) return TRUE;
+    if (cur->ok && prev->ok) {
+        socDiff = (cur->socPermille >= prev->socPermille)
+            ? (cur->socPermille - prev->socPermille)
+            : (prev->socPermille - cur->socPermille);
+        if (socDiff >= 5u) return TRUE;
+    }
+    if (notifyArmed && cur->ok) {
+        FillBatteryStatus(cur, &curBs);
+        if (curBs.PowerState != notify->PowerState) return TRUE;
+        if (notify->LowCapacity != BATTERY_UNKNOWN_CAPACITY && curBs.Capacity < notify->LowCapacity) return TRUE;
+        if (notify->HighCapacity != BATTERY_UNKNOWN_CAPACITY && curBs.Capacity > notify->HighCapacity) return TRUE;
+    }
+    return FALSE;
 }
 
 /* ---------------- battery class callbacks ---------------- */
@@ -178,36 +294,29 @@ static NTSTATUS QueryStatus(PVOID ctx, ULONG tag, PBATTERY_STATUS bs)
     BATT_SAMPLE s;
     if (tag != c->tag) return STATUS_NO_SUCH_DEVICE;
     Sample(c, &s);
-    RtlZeroMemory(bs, sizeof(*bs));
+    FillBatteryStatus(&s, bs);
     { static ULONG n; if (n++ < 3) LOG("QueryStatus soc=%lu online=%u mA=%ld", s.socPermille, s.online, s.mA); }
-    if (!s.ok) {
-        bs->Capacity = BATTERY_UNKNOWN_CAPACITY; bs->Voltage = BATTERY_UNKNOWN_VOLTAGE; bs->Rate = BATTERY_UNKNOWN_RATE;
-        return STATUS_SUCCESS;
-    }
-    if (s.online) {
-        bs->PowerState = BATTERY_POWER_ON_LINE;
-        if (s.chgState <= 4 && s.mA < 0) bs->PowerState |= BATTERY_CHARGING;   /* trickle..taper and current flowing in */
-    } else {
-        bs->PowerState = BATTERY_DISCHARGING;
-    }
-    bs->Capacity = (ULONG)((ULONGLONG)s.socPermille * DESIGN_MWH / 1000);
-    bs->Voltage  = s.mV ? s.mV : BATTERY_UNKNOWN_VOLTAGE;
-    bs->Rate     = (LONG)(-(LONGLONG)s.mA * (LONGLONG)(s.mV ? s.mV : DESIGN_MV) / 1000);   /* mW, + = charging */
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS SetStatusNotify(PVOID ctx, ULONG tag, PBATTERY_NOTIFY n)
 {
     PBATT_CTX c = (PBATT_CTX)ctx;
-    UNREFERENCED_PARAMETER(n);
     if (tag != c->tag) return STATUS_NO_SUCH_DEVICE;
-    c->notifyArmed = TRUE;    /* the poll timer notifies battc periodically; battc re-checks the thresholds */
+    if (!n) return STATUS_INVALID_PARAMETER;
+    WdfSpinLockAcquire(c->sampleLock);
+    c->notify = *n;
+    c->notifyArmed = TRUE;
+    WdfSpinLockRelease(c->sampleLock);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS DisableStatusNotify(PVOID ctx)
 {
-    ((PBATT_CTX)ctx)->notifyArmed = FALSE;
+    PBATT_CTX c = (PBATT_CTX)ctx;
+    WdfSpinLockAcquire(c->sampleLock);
+    c->notifyArmed = FALSE;
+    WdfSpinLockRelease(c->sampleLock);
     return STATUS_SUCCESS;
 }
 
@@ -222,7 +331,10 @@ static NTSTATUS SetInformation(PVOID ctx, ULONG tag, BATTERY_SET_INFORMATION_LEV
 EVT_WDF_DRIVER_DEVICE_ADD BattDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE BattPrepare;
 EVT_WDF_DEVICE_RELEASE_HARDWARE BattRelease;
+EVT_WDF_DEVICE_D0_ENTRY BattD0Entry;
+EVT_WDF_DEVICE_D0_EXIT BattD0Exit;
 EVT_WDF_TIMER BattTimer;
+EVT_WDF_WORKITEM BattSampleWork;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS BattIoctlPre;
 
 static const GUID PipaGuidBattery = { 0x72631e54, 0x78a4, 0x11d0, { 0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a } };   /* GUID_DEVICE_BATTERY */
@@ -256,10 +368,45 @@ VOID BattIfWork(WDFWORKITEM w)
     DumpInterfaces(c);
 }
 
+VOID BattSampleWork(WDFWORKITEM w)
+{
+    PBATT_CTX c = BattCtx(WdfWorkItemGetParentObject(w));
+    BATT_SAMPLE cur, prev;
+    BATTERY_NOTIFY notifyCopy;
+    BOOLEAN notifyArmedCopy;
+    BOOLEAN doNotify = FALSE;
+
+    if (InterlockedCompareExchange(&c->active, 0, 0) == 0) return;
+    if (!c->core || !c->obs) return;
+
+    Sample(c, &cur);
+
+    WdfSpinLockAcquire(c->sampleLock);
+    notifyArmedCopy = c->notifyArmed;
+    notifyCopy = c->notify;
+    if (!c->haveLastNotify) {
+        c->lastNotifySample = cur;
+        c->haveLastNotify = TRUE;
+        doNotify = TRUE;
+    } else {
+        prev = c->lastNotifySample;
+        doNotify = ShouldNotifyStatusChange(&prev, &cur, notifyArmedCopy, &notifyCopy);
+        if (doNotify) {
+            c->lastNotifySample = cur;
+        }
+    }
+    WdfSpinLockRelease(c->sampleLock);
+
+    if (doNotify && c->classHandle && InterlockedCompareExchange(&c->active, 0, 0) != 0) {
+        BatteryClassStatusNotify(c->classHandle);
+    }
+}
+
 VOID BattTimer(WDFTIMER t)
 {
     PBATT_CTX c = BattCtx(WdfTimerGetParentObject(t));
-    if (c->classHandle) BatteryClassStatusNotify(c->classHandle);
+    if (InterlockedCompareExchange(&c->active, 0, 0) == 0) return;
+    if (c->sampleWork) WdfWorkItemEnqueue(c->sampleWork);
     if (c->ticks++ == 0 && c->ifWork) WdfWorkItemEnqueue(c->ifWork);   /* ~2 s after start */
 }
 
@@ -288,7 +435,12 @@ NTSTATUS BattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xlat)
     if (!c->obs)  c->obs  = MapPhys(SPMI_OBS, SPMI_OBS_SZ);
     if (!c->core || !c->obs) { LOG("map failed"); return STATUS_INSUFFICIENT_RESOURCES; }
     LOG("spmi arb version %08X (kdquick)", RR(c->core, 0));
+    CacheSid2Apids(c);
     Sample(c, &s);
+    WdfSpinLockAcquire(c->sampleLock);
+    c->lastNotifySample = s;
+    c->haveLastNotify = TRUE;
+    WdfSpinLockRelease(c->sampleLock);
     LOG("ok=%u soc=%lu.%lu%% %lu mV %ld mA %ld.%ld C online=%u chg=%u", s.ok, s.socPermille / 10, s.socPermille % 10,
         s.mV, s.mA, s.tempDeciC / 10, s.tempDeciC % 10, s.online, s.chgState);
     if (!s.ok) LOG("first SOC read failed - starting anyway, later polls will update");
@@ -311,15 +463,44 @@ NTSTATUS BattPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xlat)
         if (!NT_SUCCESS(st)) { c->classHandle = NULL; return st; }
     }
     DumpInterfaces(c);
-    WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(2000));
+    (VOID)InterlockedExchange(&c->active, 1);
+    (VOID)WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(2000));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
+{
+    PBATT_CTX c = BattCtx(dev);
+    (VOID)InterlockedExchange(&c->active, 1);
+    if (prev != WdfPowerDeviceD3Final) {
+        if (c->sampleWork) WdfWorkItemEnqueue(c->sampleWork);
+        if (c->timer) (VOID)WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(POLL_MS));
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BattD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE targetState)
+{
+    PBATT_CTX c = BattCtx(dev);
+    BOOLEAN passive = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE;
+    UNREFERENCED_PARAMETER(targetState);
+    (VOID)InterlockedExchange(&c->active, 0);
+    if (c->timer) (VOID)WdfTimerStop(c->timer, passive);
+    if (passive && c->sampleWork) WdfWorkItemFlush(c->sampleWork);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS BattRelease(WDFDEVICE dev, WDFCMRESLIST xlat)
 {
     PBATT_CTX c = BattCtx(dev);
+    BOOLEAN passive = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE;
     UNREFERENCED_PARAMETER(xlat);
-    WdfTimerStop(c->timer, TRUE);
+    (VOID)InterlockedExchange(&c->active, 0);
+    if (c->timer) (VOID)WdfTimerStop(c->timer, passive);
+    if (passive) {
+        if (c->sampleWork) WdfWorkItemFlush(c->sampleWork);
+        if (c->ifWork) WdfWorkItemFlush(c->ifWork);
+    }
     if (c->classHandle) { BatteryClassUnload(c->classHandle); c->classHandle = NULL; }
     if (c->core) { MmUnmapIoSpace(c->core, SPMI_CORE_SZ); c->core = NULL; }
     if (c->obs)  { MmUnmapIoSpace(c->obs, SPMI_OBS_SZ); c->obs = NULL; }
@@ -331,6 +512,7 @@ NTSTATUS BattDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES a;
     WDF_TIMER_CONFIG tc;
+    WDF_WORKITEM_CONFIG wc;
     WDFDEVICE dev;
     PBATT_CTX c;
     NTSTATUS st;
@@ -340,11 +522,14 @@ NTSTATUS BattDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = BattPrepare;
     pnp.EvtDeviceReleaseHardware = BattRelease;
+    pnp.EvtDeviceD0Entry = BattD0Entry;
+    pnp.EvtDeviceD0Exit = BattD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
     st = WdfDeviceInitAssignWdmIrpPreprocessCallback(init, BattIoctlPre, IRP_MJ_DEVICE_CONTROL, NULL, 0);   /* no minor-function filter: IOCTL IRPs have minor 0 */
     if (!NT_SUCCESS(st)) return st;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, BATT_CTX);
+    a.ExecutionLevel = WdfExecutionLevelPassive;
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
     c = BattCtx(dev);
@@ -352,19 +537,31 @@ NTSTATUS BattDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     c->tag = BATTERY_TAG_INVALID;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
-    st = WdfSpinLockCreate(&a, &c->lock);
+    st = WdfWaitLockCreate(&a, &c->waitLock);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
+    st = WdfSpinLockCreate(&a, &c->sampleLock);
     if (!NT_SUCCESS(st)) return st;
 
     WDF_TIMER_CONFIG_INIT_PERIODIC(&tc, BattTimer, POLL_MS);
-    WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;   /* DISPATCH: KMDF rejects periodic passive timers (C00000BB) */
+    WDF_OBJECT_ATTRIBUTES_INIT(&a);
+    a.ParentObject = dev;   /* DISPATCH: KMDF rejects periodic passive timers (C00000BB) */
+    a.ExecutionLevel = WdfExecutionLevelDispatch;
     tc.AutomaticSerialization = FALSE;
     st = WdfTimerCreate(&tc, &a, &c->timer);
-    if (NT_SUCCESS(st)) {
-        WDF_WORKITEM_CONFIG wc;
-        WDF_WORKITEM_CONFIG_INIT(&wc, BattIfWork);
-        WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
-        st = WdfWorkItemCreate(&wc, &a, &c->ifWork);
-    }
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_WORKITEM_CONFIG_INIT(&wc, BattIfWork);
+    wc.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
+    st = WdfWorkItemCreate(&wc, &a, &c->ifWork);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_WORKITEM_CONFIG_INIT(&wc, BattSampleWork);
+    wc.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject = dev;
+    st = WdfWorkItemCreate(&wc, &a, &c->sampleWork);
     LOG("device add st=%08X", st);
     return st;
 }

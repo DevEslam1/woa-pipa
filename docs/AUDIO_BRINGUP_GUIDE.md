@@ -105,13 +105,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\staged_drivers\audio
 
 ## 3. UEFI (`--pipa-audio`) & `pipaamp` Architecture
 
-### 3.1 UEFI / DSDT Requirement (`--pipa-audio`)
+### 3.1 UEFI / DSDT Requirement (`--pipa-audio`) & `QualcommPEP` Tunables
 
 Ensure the UEFI `pipa_k-DSDT.aml` inside `Mu-pipa-qpep8250.img` (built by [`.github/workflows/build-uefi.yml`](../.github/workflows/build-uefi.yml)) includes **`--pipa-audio`** in [`acpi/make_pipa_k.py`](../acpi/make_pipa_k.py):
-- Exposes `I2C1` (`QUP0 SE1 @ 0x00984000`, GSIV `0x27A`, `gcc_qupv3_wrap0_s1_clk`, `GPIO 4/5`) and `I2C3` (`QUP0 SE3 @ 0x0098C000`, GSIV `0x27C`, `gcc_qupv3_wrap0_s3_clk`, `GPIO 119/120`) without colliding with Touch `SPI4` (`0x00990000`, GSIV `0x27D`).
-- Detaches Kona `AUDD`'s stray child reference to `\_SB.SPI4`.
-- Appends the four `ACPI\PIPA8826` (`AMP0..AMP3`, `_UID 0..3`) SPB child devices (`I2C1 0x36/0x37`, `I2C3 0x34/0x35`, reset GPIOs `144, 62, 6, 78`, INT GPIOs `129, -, 7, 92`, `_DSD` `channel`/`rx_slot`/`reset-gpio`/`i2c-addr`).
-- Works with `QualcommPEP` tunables `AudioKeepOn=1` (keeps QUP0 SE1/SE3 clocks active) and `TertTdmPinInit=1` (muxes `GPIO 133, 134, 135, 137` to `mi2s2`, 8 mA).
+- Exposes `I2C1` (`QUP0 SE1 @ 0x00984000`, GSIV `0x27A`, `gcc_qupv3_wrap0_s1_clk`, `GPIO 4/5`) and `I2C3` (`QUP0 SE3 @ 0x0098C000`, GSIV `0x27C`, `gcc_qupv3_wrap0_s3_clk`, `GPIO 119/120`) in both `\_SB` and `\_SB.PEP0.BSRC` without colliding with Touch `SPI4` (`0x00990000`, GSIV `0x27D`).
+- Clears legacy `\_SB.SPI4` resource claim from `\_SB.ADSP.SLM1.ADCM.AUDD._CRS` (replaced with an empty `ResourceTemplate () {}`).
+- Appends the four `ACPI\PIPA8826` (`AMP0..AMP3`, `_UID 0..3`) SPB child devices (`I2C1 0x36/0x37`, `I2C3 0x34/0x35`, `GpioIo` reset GPIOs `144, 62, 6, 78`, optional `GpioInt` `129, -, 7, 92`, `_DSD` `channel`/`rx_slot`/`reset-gpio`/`i2c-addr`).
+- **ADSP Memory Map Note**: `sm8250-xiaomi-pipa` `adsp_mem` (`0x8BB00000`, `0x2500000`) and squashed `qcadsp8250.mbn` ELF segments (`0x89500000..0x8BA00000`, `0x2500000`) fit inside UEFI `MemoryMapLib.c` `"PIL Reserved"` (`0x86200000..0x92700000`), while Kona `qcsubsys_ext_adsp8250.inf` defaults `MemoryReservation` to `0x1A00000` and `qcpil8250.inf` `PGCM` (`0x8BD80000..0x9A500000`) overlaps UEFI `DXE Heap` (keep this in mind when debugging ADSP PIL bring-up).
+- **`QualcommPEP` (`Services\qcpep_8480\Parameters` & `qcpep8250.inx`)**:
+  - `AudioKeepOn=1` (default `1`): protects/votes QUP0 wrapper clocks + `gcc_qupv3_wrap0_s1_clk`/`s3_clk` and QUP0 ICB routes without disturbing `s4_clk` (`SPI4`) or `s6_clk` (`BT UART6`).
+  - `TertTdmPinInit=1` (default `1`): configures `GPIO 133` (`mi2s2_sck` func `1`), `GPIO 134` (`mi2s2_data0` func `1`), `GPIO 135` (`mi2s2_ws` func `1`), and `GPIO 137` (`mi2s2_data1` func `3`, 8 mA drive, output-high on `133`/`135`).
+  - `VerboseTrace=0` (default `0`): gates verbose `KDACT` (`ICB>`/`CLK>`/`TLMM>`) `DbgPrintEx` output (set `1` for full trace logs).
+  - `EnableQmpLoadState=0` (default `0`): opt-in AOP MSG RAM (`0x0C300000`) read-only QMP header probe on D0 revalidate (zero MMIO touch when `0`).
 
 ### 3.2 `pipaamp.sys` Driver (`ACPI\PIPA8826`)
 
@@ -120,10 +125,11 @@ Ensure the UEFI `pipa_k-DSDT.aml` inside `Mu-pipa-qpep8250.img` (built by [`.git
 - Pulses each amp's active-high reset pin (`GpioIo` with direct SM8250 multi-tile TLMM fallback) and uses 16-bit big-endian ResHub SPB I2C transfers at `PASSIVE_LEVEL` under `WDFWAITLOCK` to probe `AW88261` `ID` (`0x00` -> `0x2013` / `0x2113`).
 - Reads and validates `\SystemRoot\System32\drivers\aw882xx_acf.bin` (`AW_ACF_MAGIC_ID 0x0A15F908`, `CRC-8` poly `0x8C`, chunk byte-sum) for matching `DevAddr`/`DevIndex` and music profile (`0`); falls back to a safe Linux `aw88261.c` `TERTIARY_TDM_RX_0` register table (`rx_slot` `0` or `1`) if absent or invalid.
 - Applies `InitialVolAtten` (`0x60` = `-12.0 dB` default cap) and honors `EnableSpeakerAmp` (`1` default, `0` keeps muted/powered down) read from Device Parameters or `Services\pipaamp\Parameters`.
+- **`PipaAmpEvtInterruptWorkItem` Fault Decoding & Bounded Auto-Recovery**: decodes `AW88261` `SYSST` (`0x01`) / `SYSINT` (`0x02`) faults (`OVP`/`UVLO`/`OTW`/`OCP`/`BSTOC`/`NOCLK` into `PIPAAMP_FAULT_*` flags) and, if a fault latches the amp off while `EnableSpeakerAmp=1` and `!Muted`, performs rate-limited recovery (reset + re-apply ACF/fallback at most once per 5 seconds), incrementing `FaultRecoveries`.
 - Publishes live telemetry under `Enum\ACPI\PIPA8826\<instance>\Device Parameters`:
-  `AmpChipName`, `Uid`, `ChipId`, `I2cAddr`, `Channel`, `RxSlot`, `ResetGpio`, `AcfLoaded`, `AcfRegCount`, `AmpState`, `Muted`, `EnableSpeakerAmp`, `SysSt`, `IntStatus`, `SysCtrl`, `SysCtrl2`, `I2sCtrl1`, `I2sCtrl2`, `IrqCount`, `LastI2cStatus`.
+  `AmpChipName`, `Uid`, `ChipId`, `I2cAddr`, `Channel`, `RxSlot`, `ResetGpio`, `AcfLoaded`, `AcfRegCount`, `AmpState`, `Muted`, `EnableSpeakerAmp`, `CurrentVolAtten`, `FaultRecoveries`, `SysSt`, `IntStatus`, `SysCtrl`, `SysCtrl2`, `I2sCtrl1`, `I2sCtrl2`, `IrqCount`, `LastI2cStatus`.
 - Exposes `\\.\PipaAmp0..3` and `GUID_DEVINTERFACE_PIPA_AMP` (`{88261001-7069-4B74-9301-50495041414D}`, defined in [`drivers/pipaamp/pipaamp_ioctl.h`](../drivers/pipaamp/pipaamp_ioctl.h)) with buffered IOCTLs:
-  `IOCTL_PIPAAMP_GET_STATUS` (`0x800`), `IOCTL_PIPAAMP_SET_MUTE` (`0x801`), `IOCTL_PIPAAMP_REINIT` (`0x802`), `IOCTL_PIPAAMP_READ_REG` (`0x803`).
+  `IOCTL_PIPAAMP_GET_STATUS` (`0x800`), `IOCTL_PIPAAMP_SET_MUTE` (`0x801`), `IOCTL_PIPAAMP_REINIT` (`0x802`), `IOCTL_PIPAAMP_READ_REG` (`0x803`), and `IOCTL_PIPAAMP_SET_VOLUME` (`0x804`, clamps `0..0x03FF` into `AW_REG_SYSCTRL2` `0x05`, updates `CurrentVolAtten`, and persists across fault auto-recovery until `IOCTL_PIPAAMP_REINIT`).
 
 ---
 

@@ -186,6 +186,7 @@ typedef struct owners {
     BOOLEAN usb_typec_keep_on;
     BOOLEAN audio_keep_on;
     BOOLEAN tert_tdm_pin_init;
+    BOOLEAN enable_qmp_load_state;
     BOOLEAN wcn_vote_ldo16a;
     BOOLEAN wcn_ldo16a_voted;
     BOOLEAN usb_ldo2a_voted;
@@ -250,6 +251,7 @@ typedef struct win_backend_instance {
 /* one backend per PEP0 FDO; PnP serializes prepare/release/Surprise. */
 static win_backend_instance_t* g_win_backend;
 static volatile LONG g_win_backend_generation;
+static BOOLEAN g_verbose_trace = FALSE;
 /* unverified IRQ cleanup pins the owner for the driver lifetime and forbids another
  * attach; never free its MMIO or lock. */
 
@@ -1391,7 +1393,8 @@ static int win_io_tlmm_cfg(void* ctx, const tlmm_gpio_t* config)
         return ok;
     }
 #endif
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: TLMM> pin=%lu func=%lu dir=%lu pull=%lu drive=%lu\n", (ULONG)config->pin, (ULONG)config->function, (ULONG)config->direction, (ULONG)config->pull, (ULONG)config->drive);
+    if (g_verbose_trace)
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: TLMM> pin=%lu func=%lu dir=%lu pull=%lu drive=%lu\n", (ULONG)config->pin, (ULONG)config->function, (ULONG)config->direction, (ULONG)config->pull, (ULONG)config->drive);
     r = tlmm_apply(&o->tlmm_io, config);
     if (r == TLMM_ROLLBACK_FAILED) {
         /* rollback was impossible or not verified after a hardware write. Quarantine the entire
@@ -2523,6 +2526,49 @@ static void audio_init_tert_tdm_pins(hwio_win_ctx_t* io)
                         "audio: tert_tdm pin=%lu func=%lu ok=%d", (ULONG)tert_tdm_pins[i].pin,
                         (ULONG)tert_tdm_pins[i].function, ok);
         }
+    }
+}
+
+static void qmp_probe_aop_msgram(void)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR base;
+    ULONG magic, version, features, remote_link, remote_ch;
+    ULONG local_link, local_ch, local_size, local_off;
+    int valid_hdr, remote_up;
+
+    pa.QuadPart = 0x0C300000LL;
+    base = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000u, PAGE_READONLY | PAGE_NOCACHE);
+    if (!base) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                    "qmp: AOP MSGRAM probe map failed pa=0x0C300000");
+        return;
+    }
+    KeMemoryBarrier();
+    magic = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x00u));
+    version = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x04u));
+    features = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x08u));
+    remote_link = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x0Cu));
+    remote_ch = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x14u));
+    local_link = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x24u));
+    local_ch = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x2Cu));
+    local_size = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x34u));
+    local_off = READ_REGISTER_ULONG((volatile ULONG*)(base + 0x38u));
+    MmUnmapIoSpace(base, 0x1000u);
+
+    valid_hdr = (magic == 0x4D41494Cu && version == 1u);
+    remote_up = (valid_hdr && remote_link == 0x0000FFFFu);
+    if (valid_hdr) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                    "qmp: aop-probe magic=0x%08lX ver=%lu feat=0x%08lX rlink=0x%08lX "
+                    "rch=0x%08lX llink=0x%08lX lch=0x%08lX loff=0x%08lX lsz=0x%08lX remote_up=%d",
+                    magic, version, features, remote_link, remote_ch, local_link, local_ch,
+                    local_off, local_size, remote_up);
+    } else {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                    "qmp: aop-probe invalid header magic=0x%08lX ver=%lu feat=0x%08lX "
+                    "rlink=0x%08lX (state untouched)",
+                    magic, version, features, remote_link);
     }
 }
 #endif
@@ -5054,6 +5100,7 @@ static owners_t* owners_create(VOID)
     o->usb_typec_keep_on = (registry_query_u_long(L"UsbTypecKeepOn", 1u) != 0u);
     o->audio_keep_on = (registry_query_u_long(L"AudioKeepOn", 1u) != 0u);
     o->tert_tdm_pin_init = (registry_query_u_long(L"TertTdmPinInit", 1u) != 0u);
+    o->enable_qmp_load_state = (registry_query_u_long(L"EnableQmpLoadState", 0u) != 0u);
     o->wcn_vote_ldo16a = (registry_query_u_long(L"WcnVoteLdo16a", 1u) != 0u);
     o->display.clocks = o->gcc_io;
     o->display.clocks.read32 = dispcc_read32;
@@ -5194,7 +5241,11 @@ static VOID hw_backend_win_detach_locked(_In_ WDFDEVICE dev);
 
 /* ---- 8250 bring-up: trace every applied hardware action (UFS hang investigation) ---- */
 /* live mirror to the kernel debugger: survives hangs that lose the WPP ring (SPI4 investigation) */
-#define KDACT(fmt, ...) DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: " fmt "\n", __VA_ARGS__)
+#define KDACT(fmt, ...)                                                                        \
+    (g_verbose_trace                                                                           \
+         ? (void)DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "qcpep: " fmt "\n",        \
+                            __VA_ARGS__)                                                       \
+         : (void)0)
 static int traced_bus_vote(void* ctx, const char* path, const power_action_t* a)
 {
     int ok;
@@ -5290,6 +5341,8 @@ static NTSTATUS hw_backend_win_attach_locked(_In_ WDFDEVICE dev)
     ctx = get_dev_ctx(dev);
     if (!ctx || ctx->is_control_dev)
         return STATUS_INVALID_PARAMETER;
+
+    g_verbose_trace = (registry_query_u_long(L"VerboseTrace", 0u) != 0u);
 
     attach_fence = win_owner_attach_fence(dev);
     if (!NT_SUCCESS(attach_fence))
@@ -6542,6 +6595,8 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
             audio_apply_keep_on(&inst->io, o);
         if (o->tert_tdm_pin_init)
             audio_init_tert_tdm_pins(&inst->io);
+        if (o->enable_qmp_load_state)
+            qmp_probe_aop_msgram();
 #endif
         trace_report(&inst->core);
         result = STATUS_SUCCESS;

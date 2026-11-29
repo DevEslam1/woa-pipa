@@ -61,6 +61,14 @@ typedef enum _PIPAAMP_STATE {
 #define IOCTL_PIPAAMP_READ_REG \
     CTL_CODE(FILE_DEVICE_PIPAAMP, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/*
+ * IOCTL_PIPAAMP_SET_VOLUME
+ *   Input:  ULONG volume attenuation in 0.125 dB steps (clamped to 0..0x03FF).
+ *   Output: Optional PIPAAMP_STATUS if outputBufferLength >= sizeof(PIPAAMP_STATUS).
+ */
+#define IOCTL_PIPAAMP_SET_VOLUME \
+    CTL_CODE(FILE_DEVICE_PIPAAMP, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
 typedef struct _PIPAAMP_STATUS {
     ULONG StructSize;       /* sizeof(PIPAAMP_STATUS) */
     ULONG Uid;              /* ACPI _UID (0..3) */
@@ -82,6 +90,8 @@ typedef struct _PIPAAMP_STATUS {
     ULONG I2sCtrl2;         /* Last AW88261 I2SCTRL2 (reg 0x07) */
     ULONG IrqCount;         /* Optional GpioInt interrupt count */
     ULONG LastI2cStatus;    /* Last NTSTATUS from SPB I2C transaction */
+    ULONG CurrentVolAtten;  /* Current AW88261 SYSCTRL2[9:0] volume attenuation (0..0x03FF) */
+    ULONG FaultRecoveries;  /* Bounded auto-recovery cycles triggered by fault IRQs */
 } PIPAAMP_STATUS, *PPIPAAMP_STATUS;
 
 typedef struct _PIPAAMP_REG_IO {

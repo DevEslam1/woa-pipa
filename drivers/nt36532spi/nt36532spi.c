@@ -8,11 +8,14 @@
  * --pipa-spi4). QualcommPEP handles the device's clocks, bus votes and pins (gpio8-11 qup4) on D0.
  * Register programming follows Linux drivers/spi/spi-geni-qcom.c + drivers/soc/qcom/qcom-geni-se.c.
  *
- * Stage 2: NT36532 is flash-less. At D0 the driver loads the touch firmware from
+ * Stage 2+: NT36532 is flash-less. At D0 the driver loads the touch firmware from
  * \SystemRoot\System32\drivers\nt36532_{csot,tianma}.bin (copied there by phase10, never shipped
  * in the repo), downloads it (port of pipa-mainline nt36xxx_fw_update.c, hw-CRC + cascade path),
- * waits for the FW reset state, reads FW info, then polls the event buffer every 20 ms and logs
- * finger reports ("nt365: touch ..."). No HID yet.
+ * waits for the FW reset state, reads FW info, then exposes a 10-contact parallel HID touchscreen
+ * under mshidkmdf. Subscribes to GUID_CONSOLE_DISPLAY_STATE to pause polling & release down
+ * contacts on PowerMonitorOff and verify/re-bring-up firmware via a workitem on PowerMonitorOn,
+ * computes real HID scan time from KeQueryInterruptTime(), and optionally binds a GPIO touch IRQ
+ * when present in _CRS while keeping timer polling active on the current DSDT.
  */
 #include <ntddk.h>
 #include <wdf.h>
@@ -80,12 +83,25 @@
 #define FIFO_DEPTH        16u
 #define NVT_CHUNK         1024u          /* bytes per page-set when writing SRAM */
 #define MAX_RD            128u
+#define QUP_SE4_GSIV      0x27Du         /* SPI4 controller GIC SPI in DSDT, not touch GPIO39 IRQ */
+
+/* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const GUID NT_GUID_CONSOLE_DISPLAY_STATE = {
+    0x6FE69556u, 0x704Au, 0x47A0u, { 0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u }
+};
 
 typedef struct _DEV_CTX {
     PUCHAR se;
     ULONG seLen;
+    WDFWAITLOCK ioLock;
+    WDFWORKITEM bringUpWork;
+    WDFINTERRUPT irq;
+    PVOID volatile powerCbHandle;
     BOOLEAN inited;
     BOOLEAN fwOk;
+    BOOLEAN started;
+    BOOLEAN irqConnected;
+    volatile BOOLEAN displayOff;
     volatile BOOLEAN polling;
     WDFTIMER poll;
     ULONG lastFingers;
@@ -93,30 +109,40 @@ typedef struct _DEV_CTX {
     USHORT absX, absY;
     WDFQUEUE readQ;
     USHORT scan;
+    ULONGLONG lastScanTime;
     BOOLEAN sentUp;
     UCHAR lastCid[10];
     UCHAR down[10]; USHORT lx[10], ly[10];   /* per-contact state: every contact that goes away gets a tip=0 report */
     ULONG hbLift;
     ULONG hbPolls, hbReads, hbFail, hbReports, hbDropped, hbTouch;
+    LONG volatile hbIrq;
+    ULONG rdFailLogCount;
+    LARGE_INTEGER lastHbTime;
     ULONG deadPolls, recoveries;      /* touch drop-out recovery (2026-11-28) */
     LONGLONG lastRecover;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
-static VOID BringUp(PDEV_CTX c);
+static VOID BringUp(_Inout_ PDEV_CTX c);
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD NtDeviceAdd;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP NtDeviceCleanup;
 EVT_WDF_DEVICE_PREPARE_HARDWARE NtPrepare;
 EVT_WDF_DEVICE_RELEASE_HARDWARE NtRelease;
 EVT_WDF_DEVICE_D0_ENTRY NtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT NtD0Exit;
 EVT_WDF_TIMER NtPoll;
+EVT_WDF_WORKITEM NtBringUpWorkItem;
+EVT_WDF_INTERRUPT_ISR NtIrqIsr;
+EVT_WDF_INTERRUPT_WORKITEM NtIrqWorkItem;
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL NtIoctl;
+POWER_SETTING_CALLBACK NtPowerSettingCallback;
 
-static __forceinline ULONG rd(PDEV_CTX c, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(c->se + o)); }
+static __forceinline ULONG rd(_In_ PDEV_CTX c, _In_ ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(c->se + o)); }
 
-static __forceinline VOID wr(PDEV_CTX c, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(c->se + o), v); }
-static VOID GeniPacking8(PDEV_CTX c)
+static __forceinline VOID wr(_In_ PDEV_CTX c, _In_ ULONG o, _In_ ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(c->se + o), v); }
+
+static VOID GeniPacking8(_In_ PDEV_CTX c)
 {
     ULONG cfg[4] = { 0 }, i, idx = 7, cfg0, cfg1;
     for (i = 0; i < 4; i++) {
@@ -131,7 +157,7 @@ static VOID GeniPacking8(PDEV_CTX c)
     wr(c, SE_GENI_BYTE_GRAN, 0);  /* bpw / 16 */
 }
 
-static NTSTATUS GeniInit(PDEV_CTX c)
+static NTSTATUS GeniInit(_In_ PDEV_CTX c)
 {
     ULONG fw = rd(c, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xFF, hw0 = rd(c, SE_HW_PARAM_0);
     LOG("SE fw_rev=%08X proto=%lu hw_param0=%08X tx_fifo_depth=%lu status=%08X", fw, proto, hw0, (hw0 >> 16) & 0x3F, rd(c, GENI_STATUS));
@@ -169,7 +195,7 @@ static NTSTATUS GeniInit(PDEV_CTX c)
 }
 
 /* Streaming polled transfer of any length. rx == NULL -> TX only. CS held for the whole transfer. */
-static NTSTATUS GeniXfer(PDEV_CTX c, const UCHAR *tx, UCHAR *rx, ULONG len)
+static NTSTATUS GeniXfer(_In_ PDEV_CTX c, _In_reads_bytes_(len) const UCHAR *tx, _Out_writes_bytes_opt_(len) UCHAR *rx, _In_ ULONG len)
 {
     ULONG txw = 0, words = (len + 3) / 4, got = 0, st, spin = 0;
     if (len == 0) return STATUS_INVALID_PARAMETER;
@@ -208,25 +234,29 @@ static NTSTATUS GeniXfer(PDEV_CTX c, const UCHAR *tx, UCHAR *rx, ULONG len)
 }
 
 /* ---------------- Novatek SPI protocol (pipa-mainline nt36xxx.c) ---------------- */
-static NTSTATUS NvtSetPage(PDEV_CTX c, ULONG addr)
+static NTSTATUS NvtSetPage(_In_ PDEV_CTX c, _In_ ULONG addr)
 {
-    UCHAR tx[3] = { 0xFF | 0x80, (UCHAR)((addr >> 15) & 0xFF), (UCHAR)((addr >> 7) & 0xFF) };
+    UCHAR tx[3];
+
+    tx[0] = (UCHAR)(0xFFu | 0x80u);
+    tx[1] = (UCHAR)((addr >> 15) & 0xFFu);
+    tx[2] = (UCHAR)((addr >> 7) & 0xFFu);
     return GeniXfer(c, tx, NULL, 3);
 }
 /* write n bytes at the current page, offset (addr & 0x7F) */
-static NTSTATUS NvtWriteRaw(PDEV_CTX c, ULONG addr, const UCHAR *d, ULONG n, UCHAR *scratch)
+static NTSTATUS NvtWriteRaw(_In_ PDEV_CTX c, _In_ ULONG addr, _In_reads_bytes_(n) const UCHAR *d, _In_ ULONG n, _Out_writes_bytes_(n + 1) UCHAR *scratch)
 {
     scratch[0] = (UCHAR)((addr & 0x7F) | 0x80);
     RtlCopyMemory(scratch + 1, d, n);
     return GeniXfer(c, scratch, NULL, n + 1);
 }
-static NTSTATUS NvtWriteAddr(PDEV_CTX c, ULONG addr, UCHAR v)
+static NTSTATUS NvtWriteAddr(_In_ PDEV_CTX c, _In_ ULONG addr, _In_ UCHAR v)
 {
     UCHAR s[2]; NTSTATUS st = NvtSetPage(c, addr);
     return NT_SUCCESS(st) ? NvtWriteRaw(c, addr, &v, 1, s) : st;
 }
 /* read n bytes at the current page: cmd, dummy, data */
-static NTSTATUS NvtReadRaw(PDEV_CTX c, ULONG addr, UCHAR *out, ULONG n)
+static NTSTATUS NvtReadRaw(_In_ PDEV_CTX c, _In_ ULONG addr, _Out_writes_bytes_(n) UCHAR *out, _In_ ULONG n)
 {
     UCHAR tx[MAX_RD + 2] = { 0 }, rx[MAX_RD + 2] = { 0 }; NTSTATUS st;
     if (n > MAX_RD) return STATUS_INVALID_PARAMETER;
@@ -235,7 +265,7 @@ static NTSTATUS NvtReadRaw(PDEV_CTX c, ULONG addr, UCHAR *out, ULONG n)
     if (NT_SUCCESS(st)) RtlCopyMemory(out, rx + 2, n);
     return st;
 }
-static NTSTATUS NvtRead(PDEV_CTX c, ULONG addr, UCHAR *out, ULONG n)
+static NTSTATUS NvtRead(_In_ PDEV_CTX c, _In_ ULONG addr, _Out_writes_bytes_(n) UCHAR *out, _In_ ULONG n)
 {
     NTSTATUS st = NvtSetPage(c, addr);
     return NT_SUCCESS(st) ? NvtReadRaw(c, addr, out, n) : st;
@@ -265,10 +295,13 @@ static NTSTATUS NvtRead(PDEV_CTX c, ULONG addr, UCHAR *out, ULONG n)
 typedef struct { ULONG bin, sram, size, crc; } BINMAP;
 #define MAX_PART 32
 
-static ULONG W32(const UCHAR *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((ULONG)p[3] << 24); }
+static ULONG W32(_In_reads_bytes_(4) const UCHAR *p)
+{
+    return (ULONG)p[0] | ((ULONG)p[1] << 8) | ((ULONG)p[2] << 16) | ((ULONG)p[3] << 24);
+}
 
 /* nvt_bin_header_parser (hw_crc variant) */
-static ULONG ParseHeader(const UCHAR *fw, ULONG fwsize, BINMAP *m, BOOLEAN *cascade)
+static ULONG ParseHeader(_In_reads_bytes_(fwsize) const UCHAR *fw, _In_ ULONG fwsize, _Out_writes_(MAX_PART) BINMAP *m, _Out_ BOOLEAN *cascade)
 {
     ULONG end = W32(fw), pos, info = 0, ovly = 0, parts, list, ilmdlm = 2;
     BOOLEAN findHdr = FALSE;
@@ -299,16 +332,16 @@ static ULONG ParseHeader(const UCHAR *fw, ULONG fwsize, BINMAP *m, BOOLEAN *casc
     return parts;
 }
 
-static VOID SetCrcBank(PDEV_CTX c, ULONG des, ULONG sram, ULONG lenA, ULONG size, ULONG gck, ULONG crc)
+static VOID SetCrcBank(_In_ PDEV_CTX c, _In_ ULONG des, _In_ ULONG sram, _In_ ULONG lenA, _In_ ULONG size, _In_ ULONG gck, _In_ ULONG crc)
 {
     UCHAR s[8], d[4];
-    NvtSetPage(c, des);
-    d[0] = (UCHAR)sram; d[1] = (UCHAR)(sram >> 8); d[2] = (UCHAR)(sram >> 16); NvtWriteRaw(c, des, d, 3, s);
-    d[0] = (UCHAR)size; d[1] = (UCHAR)(size >> 8); d[2] = (UCHAR)(size >> 16); NvtWriteRaw(c, lenA, d, 3, s);
-    d[0] = (UCHAR)crc; d[1] = (UCHAR)(crc >> 8); d[2] = (UCHAR)(crc >> 16); d[3] = (UCHAR)(crc >> 24); NvtWriteRaw(c, gck, d, 4, s);
+    (VOID)NvtSetPage(c, des);
+    d[0] = (UCHAR)sram; d[1] = (UCHAR)(sram >> 8); d[2] = (UCHAR)(sram >> 16); (VOID)NvtWriteRaw(c, des, d, 3, s);
+    d[0] = (UCHAR)size; d[1] = (UCHAR)(size >> 8); d[2] = (UCHAR)(size >> 16); (VOID)NvtWriteRaw(c, lenA, d, 3, s);
+    d[0] = (UCHAR)crc; d[1] = (UCHAR)(crc >> 8); d[2] = (UCHAR)(crc >> 16); d[3] = (UCHAR)(crc >> 24); (VOID)NvtWriteRaw(c, gck, d, 4, s);
 }
 
-static NTSTATUS WriteSram(PDEV_CTX c, const UCHAR *fw, ULONG sram, ULONG size, ULONG bin, UCHAR *scratch)
+static NTSTATUS WriteSram(_In_ PDEV_CTX c, _In_ const UCHAR *fw, _In_ ULONG sram, _In_ ULONG size, _In_ ULONG bin, _Out_writes_bytes_(NVT_CHUNK + 1) UCHAR *scratch)
 {
     NTSTATUS st = STATUS_SUCCESS;
     while (size) {
@@ -321,11 +354,11 @@ static NTSTATUS WriteSram(PDEV_CTX c, const UCHAR *fw, ULONG sram, ULONG size, U
     return st;
 }
 
-static NTSTATUS CheckResetState(PDEV_CTX c, UCHAR want, ULONG tries)
+static NTSTATUS CheckResetState(_In_ PDEV_CTX c, _In_ UCHAR want, _In_ ULONG tries)
 {
-    UCHAR b[6]; ULONG i;
+    UCHAR b[6] = { 0 }; ULONG i;
     for (i = 0; i < tries; i++) {
-        NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
+        (VOID)NvtRead(c, EVENT_BUF_ADDR | EV_RESET_COMPLETE, b, 5);
         if (b[0] >= want && b[0] <= RESET_STATE_MAX) { LOG("reset state 0x%02X (want >= 0x%02X) after %lu", b[0], want, i); return STATUS_SUCCESS; }
         KeStallExecutionProcessor(10000);
     }
@@ -334,10 +367,10 @@ static NTSTATUS CheckResetState(PDEV_CTX c, UCHAR want, ULONG tries)
 }
 
 /* nvt_download_firmware_hw_crc (cascade) */
-static NTSTATUS Download(PDEV_CTX c, const UCHAR *fw, ULONG fwsize)
+static NTSTATUS Download(_In_ PDEV_CTX c, _In_reads_bytes_(fwsize) const UCHAR *fw, _In_ ULONG fwsize)
 {
     BINMAP m[MAX_PART] = { 0 }; BOOLEAN casc; ULONG parts, i, tries; NTSTATUS st = STATUS_UNSUCCESSFUL;
-    UCHAR *scratch; UCHAR b[8];
+    UCHAR *scratch; UCHAR b[8] = { 0 };
     LARGE_INTEGER t0, t1, f;
     parts = ParseHeader(fw, fwsize, m, &casc);
     if (!parts) return STATUS_INVALID_IMAGE_FORMAT;
@@ -345,34 +378,34 @@ static NTSTATUS Download(PDEV_CTX c, const UCHAR *fw, ULONG fwsize)
     if (!scratch) return STATUS_INSUFFICIENT_RESOURCES;
     for (tries = 0; tries < 3; tries++) {
         t0 = KeQueryPerformanceCounter(&f);
-        NvtWriteAddr(c, SWRST_N8_ADDR, 0x69);          /* bootloader reset */
+        (VOID)NvtWriteAddr(c, SWRST_N8_ADDR, 0x69);          /* bootloader reset */
         KeStallExecutionProcessor(5000);
         SetCrcBank(c, ILM_DES_ADDR, m[0].sram, ILM_LENGTH_ADDR, m[0].size, G_ILM_CHECKSUM_ADDR, m[0].crc);
         SetCrcBank(c, DLM_DES_ADDR, m[1].sram, DLM_LENGTH_ADDR, m[1].size, G_DLM_CHECKSUM_ADDR, m[1].crc);
-        if (casc) NvtWriteAddr(c, TX_AUTO_COPY_EN, 0x56); /* CHECK_TX_AUTO_COPY_EN */
+        if (casc) (VOID)NvtWriteAddr(c, TX_AUTO_COPY_EN, 0x56); /* CHECK_TX_AUTO_COPY_EN */
         for (i = 0, st = STATUS_SUCCESS; i < parts && NT_SUCCESS(st); i++)
             if (m[i].size) st = WriteSram(c, fw, m[i].sram, m[i].size + 1, m[i].bin, scratch);
         if (!NT_SUCCESS(st)) { LOG("write firmware failed %08X", st); continue; }
         if (casc) {
-            for (i = 0; i < 200; i++) { NvtRead(c, TX_AUTO_COPY_EN, b, 1); if (b[0] == 0) break; KeStallExecutionProcessor(1000); }
+            for (i = 0; i < 200; i++) { (VOID)NvtRead(c, TX_AUTO_COPY_EN, b, 1); if (b[0] == 0) break; KeStallExecutionProcessor(1000); }
             LOG("auto copy wait i=%lu val=%02X", i, b[0]);
         }
         /* nvt_fw_crc_enable + nvt_boot_ready */
-        NvtSetPage(c, EVENT_BUF_ADDR);
-        b[0] = 0x00; NvtWriteRaw(c, EV_RESET_COMPLETE, b, 1, scratch);
-        b[0] = 0xAE; NvtWriteRaw(c, EV_HOST_CMD, b, 1, scratch);
-        NvtWriteAddr(c, BOOT_RDY_ADDR, 1);
+        (VOID)NvtSetPage(c, EVENT_BUF_ADDR);
+        b[0] = 0x00; (VOID)NvtWriteRaw(c, EV_RESET_COMPLETE, b, 1, scratch);
+        b[0] = 0xAE; (VOID)NvtWriteRaw(c, EV_HOST_CMD, b, 1, scratch);
+        (VOID)NvtWriteAddr(c, BOOT_RDY_ADDR, 1);
         KeStallExecutionProcessor(5000);
         t1 = KeQueryPerformanceCounter(NULL);
         LOG("download pass %lu took %lu ms", tries, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart));
         st = CheckResetState(c, RESET_STATE_INIT, 10);
         if (NT_SUCCESS(st)) break;
         {   /* nvt_read_bld_hw_crc */
-            UCHAR g[4], r[4];
-            NvtRead(c, BLD_ILM_DLM_CRC_ADDR, b, 1);
-            NvtRead(c, G_ILM_CHECKSUM_ADDR, g, 4); NvtRead(c, R_ILM_CHECKSUM_ADDR, r, 4);
+            UCHAR g[4] = { 0 }, r[4] = { 0 };
+            (VOID)NvtRead(c, BLD_ILM_DLM_CRC_ADDR, b, 1);
+            (VOID)NvtRead(c, G_ILM_CHECKSUM_ADDR, g, 4); (VOID)NvtRead(c, R_ILM_CHECKSUM_ADDR, r, 4);
             LOG("crc flag=%02X ilm bin=%08lX golden=%08lX result=%08lX", b[0], m[0].crc, W32(g), W32(r));
-            NvtRead(c, G_DLM_CHECKSUM_ADDR, g, 4); NvtRead(c, R_DLM_CHECKSUM_ADDR, r, 4);
+            (VOID)NvtRead(c, G_DLM_CHECKSUM_ADDR, g, 4); (VOID)NvtRead(c, R_DLM_CHECKSUM_ADDR, r, 4);
             LOG("dlm bin=%08lX golden=%08lX result=%08lX", m[1].crc, W32(g), W32(r));
         }
     }
@@ -380,10 +413,12 @@ static NTSTATUS Download(PDEV_CTX c, const UCHAR *fw, ULONG fwsize)
     return st;
 }
 
-static NTSTATUS LoadFile(PCWSTR path, UCHAR **buf, ULONG *len)
+static NTSTATUS LoadFile(_In_ PCWSTR path, _Outptr_result_bytebuffer_(*len) UCHAR **buf, _Out_ ULONG *len)
 {
     UNICODE_STRING us; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h; NTSTATUS st;
     FILE_STANDARD_INFORMATION fsi;
+    *buf = NULL;
+    *len = 0;
     RtlInitUnicodeString(&us, path);
     InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -448,7 +483,7 @@ static const HID_DESCRIPTOR g_HidDesc = {
     sizeof(HID_DESCRIPTOR), 0x21, 0x0100, 0x00, 0x01, { 0x22, sizeof(g_ReportDesc) }
 };
 
-static NTSTATUS CopyOut(WDFREQUEST r, const VOID *src, size_t len)
+static NTSTATUS CopyOut(_In_ WDFREQUEST r, _In_reads_bytes_(len) const VOID *src, _In_ size_t len)
 {
     WDFMEMORY m; size_t cap; NTSTATUS st = WdfRequestRetrieveOutputMemory(r, &m);
     if (!NT_SUCCESS(st)) return st;
@@ -459,6 +494,7 @@ static NTSTATUS CopyOut(WDFREQUEST r, const VOID *src, size_t len)
     return st;
 }
 
+_Use_decl_annotations_
 VOID NtIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, ULONG code)
 {
     PDEV_CTX c = GetCtx(WdfIoQueueGetDevice(q)); NTSTATUS st = STATUS_NOT_SUPPORTED;
@@ -502,11 +538,12 @@ VOID NtIoctl(WDFQUEUE q, WDFREQUEST r, size_t outLen, size_t inLen, ULONG code)
     WdfRequestComplete(r, st);
 }
 
-static VOID SendReport(PDEV_CTX c, const TOUCH_REPORT *rep)
+static VOID SendReport(_Inout_ PDEV_CTX c, _In_ const TOUCH_REPORT *rep)
 {
     WDFREQUEST r;
-    if (!c->readQ) return;
     NTSTATUS st;
+
+    if (!c->readQ) return;
     if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) { c->hbDropped++; return; }   /* nobody reading: drop */
     c->hbReports++;
     st = CopyOut(r, rep, sizeof(*rep));
@@ -514,58 +551,156 @@ static VOID SendReport(PDEV_CTX c, const TOUCH_REPORT *rep)
     WdfRequestComplete(r, st);
 }
 
-VOID NtPoll(WDFTIMER t)
+/* Caller holds c->ioLock at PASSIVE_LEVEL. */
+static USHORT NtAdvanceScanTimeLocked(_Inout_ PDEV_CTX c)
 {
-    PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG delta;
+
+    if (c->lastScanTime == 0ULL || now <= c->lastScanTime) {
+        delta = 200ULL;
+    } else {
+        /* KeQueryInterruptTime ticks are 100 ns; HID scan time unit is 100 us (= 1000 ticks). */
+        delta = (now - c->lastScanTime) / 1000ULL;
+        if (delta < 10ULL) {
+            delta = 10ULL;
+        } else if (delta > 65535ULL) {
+            delta = 65535ULL;
+        }
+    }
+    c->lastScanTime = now;
+    c->scan = (USHORT)(c->scan + (USHORT)delta);
+    return c->scan;
+}
+
+/* Caller holds c->ioLock at PASSIVE_LEVEL. Emits a tip=0 lift report for any contacts still down. */
+static VOID NtEmitLiftReportLocked(_Inout_ PDEV_CTX c)
+{
+    TOUCH_REPORT rep;
+    ULONG k;
+    ULONG m = 0;
+
+    RtlZeroMemory(&rep, sizeof(rep));
+    rep.rid = RID_TOUCH;
+    for (k = 0; k < MAX_CONTACTS && m < MAX_CONTACTS; k++) {
+        if (c->down[k]) {
+            rep.c[m].tip = 0;
+            rep.c[m].cid = (UCHAR)k;
+            rep.c[m].x = c->lx[k];
+            rep.c[m].y = c->ly[k];
+            m++;
+            c->down[k] = 0;
+            c->hbLift++;
+        }
+    }
+    if (m != 0u) {
+        rep.count = (UCHAR)m;
+        rep.scan = NtAdvanceScanTimeLocked(c);
+        SendReport(c, &rep);
+    }
+    c->lastFingers = 0;
+}
+
+/* Caller holds c->ioLock at PASSIVE_LEVEL. */
+static BOOLEAN NtCheckFwAliveLocked(_Inout_ PDEV_CTX c)
+{
+    UCHAR ev[8];
+    UCHAR fw[4];
+    ULONG k;
+    ULONG e77 = 1u;
+    NTSTATUS st;
+
+    if (!c->fwOk || !c->inited || !c->se) {
+        return FALSE;
+    }
+    if (((rd(c, GENI_FW_REVISION_RO) >> 8) & 0xFFu) != 1u ||
+        (rd(c, GENI_SER_M_CLK_CFG) & 1u) == 0u) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(ev, sizeof(ev));
+    st = NvtRead(c, EVENT_BUF_ADDR, ev, sizeof(ev));
+    if (!NT_SUCCESS(st)) {
+        return FALSE;
+    }
+    for (k = 0u; k < sizeof(ev); k++) {
+        if (ev[k] != 0x77u) {
+            e77 = 0u;
+            break;
+        }
+    }
+    if (e77 != 0u) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(fw, sizeof(fw));
+    st = NvtRead(c, EVENT_BUF_ADDR | EV_FWINFO, fw, sizeof(fw));
+    if (!NT_SUCCESS(st)) {
+        return FALSE;
+    }
+    /* Novatek firmware populates ver at fw[0] and ~ver at fw[1]. */
+    if (fw[0] == 0x00u || fw[0] == 0x77u || fw[0] == 0xFFu ||
+        (UCHAR)(fw[0] + fw[1]) != 0xFFu) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Caller holds c->ioLock at PASSIVE_LEVEL. */
+static VOID NtServiceTouchLocked(_Inout_ PDEV_CTX c, _Out_ ULONG *fingersOut)
+{
     UCHAR d[POINT_DATA_LEN + PEN_DATA_LEN + 1] = { 0 };
     TOUCH_REPORT rep;
     ULONG i, n = 0;
-    static ULONG rdfail;
     NTSTATUS rs;
-    if (!c->fwOk || !c->se) { LOG("poll: stopped (fwOk=%d se=%p)", c->fwOk, c->se); return; }
+
+    *fingersOut = 0;
     c->hbPolls++;
     rs = NvtRead(c, EVENT_BUF_ADDR, d, POINT_DATA_LEN + PEN_DATA_LEN);
-    if (!NT_SUCCESS(rs)) { c->hbFail++; if (++rdfail <= 5) LOG("poll: read failed %08X", rs); goto rearm; }
+    if (!NT_SUCCESS(rs)) {
+        c->hbFail++;
+        if (++c->rdFailLogCount <= 5u) {
+            LOG("poll: read failed %08X", rs);
+        }
+        return;
+    }
     c->hbReads++;
+
     {   /* Drop-out recovery: the NT36532 is flash-less. If it resets (ESD, rail glitch) it loses its firmware and
            the event buffer reads the 0x77 ESD/reset pattern. After ~1 s of that, re-download the
            firmware (at most once every 10 s). */
-        ULONG k, ff = 0, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
-                                                         buffer once a finger has been seen (touches keep coming) */
+        ULONG k, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
+                                                  buffer once a finger has been seen (touches keep coming) */
         for (k = 0; k < 8; k++) { if (d[k] != 0x77) e77 = 0; }
         if (e77) c->deadPolls++; else c->deadPolls = 0;
         KeQuerySystemTimePrecise(&now);
         if (c->deadPolls >= 50 && now.QuadPart - c->lastRecover > 100000000LL) {
             c->lastRecover = now.QuadPart; c->recoveries++;
-            LOG("recover #%lu: controller not answering (%s for %lu polls) - re-downloading firmware",
-                c->recoveries, ff ? "all FF" : "0x77", c->deadPolls);
-            {                          /* release any finger the OS still thinks is down */
-                ULONG m = 0;
-                RtlZeroMemory(&rep, sizeof(rep)); rep.rid = RID_TOUCH;
-                for (k = 0; k < 10 && m < MAX_CONTACTS; k++)
-                    if (c->down[k]) { rep.c[m].cid = (UCHAR)k; rep.c[m].x = c->lx[k]; rep.c[m].y = c->ly[k]; m++; c->down[k] = 0; }
-                if (m) { rep.count = (UCHAR)m; c->scan = (USHORT)(c->scan + 200); rep.scan = c->scan; SendReport(c, &rep); }
-                c->lastFingers = 0;
-            }
+            LOG("recover #%lu: controller not answering (0x77 for %lu polls) - re-downloading firmware",
+                c->recoveries, c->deadPolls);
+            NtEmitLiftReportLocked(c);
             BringUp(c);
             LOG("recover #%lu: %s", c->recoveries, c->fwOk ? "firmware reloaded, polling resumes" : "FAILED (will retry)");
             if (!c->fwOk) { c->fwOk = TRUE; c->deadPolls = 0; }   /* keep polling so a later retry can happen */
-            goto rearm;
+            return;
         }
     }
+
     {   /* heartbeat every ~10 s: shows whether polling, the SPI reads, the controller and the HID reader are alive */
-        static LARGE_INTEGER last; LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
-        if (now.QuadPart - last.QuadPart > 100000000LL) {
+        LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
+        if (now.QuadPart - c->lastHbTime.QuadPart > 100000000LL) {
             ULONG k, same77 = 1, sameFF = 1, zero = 1;
+            ULONG irqCnt = (ULONG)InterlockedExchange(&c->hbIrq, 0);
             for (k = 1; k < 8; k++) { if (d[k] != 0x77) same77 = 0; if (d[k] != 0xFF) sameFF = 0; if (d[k]) zero = 0; }
-            LOG("hb: polls=%lu reads=%lu fail=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
-                c->hbPolls, c->hbReads, c->hbFail, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
+            LOG("hb: polls=%lu reads=%lu fail=%lu irqs=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
+                c->hbPolls, c->hbReads, c->hbFail, irqCnt, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
                 same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "");
-            last = now;
+            c->lastHbTime = now;
             c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = 0;
         }
     }
+
     RtlZeroMemory(&rep, sizeof(rep));
     rep.rid = RID_TOUCH;
     {   /* 2026-11-28 touch drop-out fix: previously a contact that disappeared while another finger stayed down
@@ -596,8 +731,7 @@ VOID NtPoll(WDFTIMER t)
         }
         for (i = 0; i < 10; i++) c->down[i] = cur[i];
         if (k) {
-            c->scan = (USHORT)(c->scan + 200);   /* 20 ms in 100 us units */
-            rep.scan = c->scan;
+            rep.scan = NtAdvanceScanTimeLocked(c);
             rep.count = (UCHAR)k;
             SendReport(c, &rep);
         }
@@ -605,11 +739,148 @@ VOID NtPoll(WDFTIMER t)
     if (n) c->hbTouch++;
     for (i = 0; i < n; i++) c->lastCid[i] = rep.c[i].cid;
     c->lastFingers = n;
-rearm:
-    if (c->polling) WdfTimerStart(t, WDF_REL_TIMEOUT_IN_MS(n ? 10 : 20));
-    else LOG("poll: polling flag cleared - timer not re-armed");
+    *fingersOut = n;
 }
 
+_Use_decl_annotations_
+VOID NtPoll(WDFTIMER t)
+{
+    PDEV_CTX c = GetCtx(WdfTimerGetParentObject(t));
+    ULONG n = 0;
+    BOOLEAN rearm = FALSE;
+    BOOLEAN irqMode = FALSE;
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
+    if (!c->displayOff && c->polling && c->fwOk && c->se != NULL) {
+        NtServiceTouchLocked(c, &n);
+    }
+    if (c->polling && !c->displayOff && c->fwOk && c->se != NULL) {
+        rearm = TRUE;
+        irqMode = c->irqConnected;
+    }
+    WdfWaitLockRelease(c->ioLock);
+
+    if (rearm) {
+        ULONG delayMs = (n != 0u) ? 10u : (irqMode ? 50u : 20u);
+        WdfTimerStart(t, WDF_REL_TIMEOUT_IN_MS(delayMs));
+    } else {
+        LOG("poll: stopped (polling=%lu displayOff=%lu fwOk=%lu se=%p)",
+            (ULONG)c->polling, (ULONG)c->displayOff, (ULONG)c->fwOk, c->se);
+    }
+}
+
+_Use_decl_annotations_
+VOID NtBringUpWorkItem(WDFWORKITEM workItem)
+{
+    WDFDEVICE dev = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    PDEV_CTX c = GetCtx(dev);
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
+    if (!c->displayOff && c->started && c->se != NULL) {
+        if (!NtCheckFwAliveLocked(c)) {
+            LOG("display wake: FW check failed or 0x77 reset detected - running BringUp");
+            NtEmitLiftReportLocked(c);
+            BringUp(c);
+        }
+        if (!c->displayOff && c->fwOk && c->se != NULL && !c->polling) {
+            c->polling = TRUE;
+            c->lastScanTime = KeQueryInterruptTime();
+            if (c->poll != NULL) {
+                WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(20));
+            }
+            LOG("display wake: polling restarted");
+        }
+    }
+    WdfWaitLockRelease(c->ioLock);
+}
+
+/* Keep ISR DIRQL-safe: if PassiveHandling falls back to FALSE, this runs at DIRQL. */
+_Use_decl_annotations_
+BOOLEAN NtIrqIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+{
+    PDEV_CTX c = GetCtx(WdfInterruptGetDevice(Interrupt));
+
+    UNREFERENCED_PARAMETER(MessageID);
+
+    (VOID)InterlockedIncrement(&c->hbIrq);
+    (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID NtIrqWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+{
+    PDEV_CTX c = GetCtx(WdfInterruptGetDevice(Interrupt));
+    ULONG n = 0;
+
+    UNREFERENCED_PARAMETER(AssociatedObject);
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
+    if (!c->displayOff && c->fwOk && c->se != NULL) {
+        NtServiceTouchLocked(c, &n);
+    }
+    WdfWaitLockRelease(c->ioLock);
+}
+
+_Use_decl_annotations_
+NTSTATUS NtPowerSettingCallback(
+    LPCGUID SettingGuid,
+    PVOID Value,
+    ULONG ValueLength,
+    PVOID Context
+)
+{
+    WDFDEVICE dev = (WDFDEVICE)Context;
+    PDEV_CTX c;
+    ULONG newState;
+
+    if (!dev || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (RtlCompareMemory(SettingGuid, &NT_GUID_CONSOLE_DISPLAY_STATE, sizeof(GUID)) != sizeof(GUID)) {
+        return STATUS_SUCCESS;
+    }
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    c = GetCtx(dev);
+    newState = *(const ULONG *)Value;
+
+    if (newState == (ULONG)PowerMonitorOff) {
+        WdfWaitLockAcquire(c->ioLock, NULL);
+        c->displayOff = TRUE;
+        c->polling = FALSE;
+        NtEmitLiftReportLocked(c);
+        WdfWaitLockRelease(c->ioLock);
+
+        /* Stop timer outside ioLock so an in-flight NtPoll never deadlocks. */
+        if (c->poll != NULL) {
+            WdfTimerStop(c->poll, TRUE);
+        }
+        LOG("display off: polling stopped");
+    } else if (newState == (ULONG)PowerMonitorOn || newState == (ULONG)PowerMonitorDim) {
+        BOOLEAN needWork = FALSE;
+
+        WdfWaitLockAcquire(c->ioLock, NULL);
+        c->displayOff = FALSE;
+        if (c->started && c->se != NULL && !c->polling) {
+            needWork = TRUE;
+        }
+        WdfWaitLockRelease(c->ioLock);
+
+        if (needWork && c->bringUpWork != NULL) {
+            WdfWorkItemEnqueue(c->bringUpWork);
+        }
+        LOG("display state -> %lu (wakeWork=%lu)", newState, (ULONG)needWork);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
 {
     WDF_DRIVER_CONFIG cfg;
@@ -617,10 +888,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }
 
+_Use_decl_annotations_
 NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp; WDF_OBJECT_ATTRIBUTES a; WDFDEVICE dev; NTSTATUS st;
     WDF_TIMER_CONFIG tc; WDF_OBJECT_ATTRIBUTES ta;
+    WDF_WORKITEM_CONFIG wc; WDF_OBJECT_ATTRIBUTES wa;
+    PDEV_CTX c;
     UNREFERENCED_PARAMETER(drv);
     WdfFdoInitSetFilter(init);         /* lower filter below mshidkmdf */
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -630,14 +904,29 @@ NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
     pnp.EvtDeviceD0Exit = NtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, DEV_CTX);
+    a.EvtCleanupCallback = NtDeviceCleanup;
     st = WdfDeviceCreate(&init, &a, &dev);
     if (!NT_SUCCESS(st)) return st;
+    c = GetCtx(dev);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&a);
+    a.ParentObject = dev;
+    st = WdfWaitLockCreate(&a, &c->ioLock);
+    if (!NT_SUCCESS(st)) { LOG("ioLock create failed %08X", st); return st; }
+
+    WDF_WORKITEM_CONFIG_INIT(&wc, NtBringUpWorkItem);
+    wc.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&wa);
+    wa.ParentObject = dev;
+    st = WdfWorkItemCreate(&wc, &wa, &c->bringUpWork);
+    if (!NT_SUCCESS(st)) { LOG("bringUpWork create failed %08X", st); return st; }
+
     WDF_TIMER_CONFIG_INIT(&tc, NtPoll);   /* passive timers cannot be periodic: one-shot, re-armed in NtPoll */
     tc.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&ta);
     ta.ParentObject = dev;
     ta.ExecutionLevel = WdfExecutionLevelPassive;
-    st = WdfTimerCreate(&tc, &ta, &GetCtx(dev)->poll);
+    st = WdfTimerCreate(&tc, &ta, &c->poll);
     if (!NT_SUCCESS(st)) LOG("poll timer create failed %08X", st);
     {
         WDF_IO_QUEUE_CONFIG qc; WDFQUEUE q;
@@ -647,17 +936,38 @@ NTSTATUS NtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
         if (!NT_SUCCESS(st)) { LOG("default queue st=%08X", st); return st; }
         WDF_IO_QUEUE_CONFIG_INIT(&qc, WdfIoQueueDispatchManual);
         qc.PowerManaged = WdfFalse;
-        st = WdfIoQueueCreate(dev, &qc, WDF_NO_OBJECT_ATTRIBUTES, &GetCtx(dev)->readQ);
+        st = WdfIoQueueCreate(dev, &qc, WDF_NO_OBJECT_ATTRIBUTES, &c->readQ);
         if (!NT_SUCCESS(st)) { LOG("read queue st=%08X", st); return st; }
     }
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
+VOID NtDeviceCleanup(WDFOBJECT obj)
+{
+    WDFDEVICE dev = (WDFDEVICE)obj;
+    PDEV_CTX c = GetCtx(dev);
+    PVOID cbHandle;
+
+    cbHandle = InterlockedExchangePointer(&c->powerCbHandle, NULL);
+    if (cbHandle != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        PoUnregisterPowerSettingCallback(cbHandle);
+    }
+}
+
+_Use_decl_annotations_
 NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
 {
-    PDEV_CTX c = GetCtx(dev); ULONG i;
-    UNREFERENCED_PARAMETER(raw);
-    for (i = 0; i < WdfCmResourceListGetCount(xl); i++) {
+    PDEV_CTX c = GetCtx(dev);
+    ULONG i;
+    ULONG count;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqXl = NULL;
+    NTSTATUS st;
+    PVOID cbHandle = NULL;
+
+    count = WdfCmResourceListGetCount(xl);
+    for (i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(xl, i);
         if (r->Type == CmResourceTypeMemory && !c->se) {
             if (r->u.Memory.Start.QuadPart != 0x990000) {   /* only pipa's SE4 - never a Kona MTP DSDT SPI4 */
@@ -667,32 +977,127 @@ NTSTATUS NtPrepare(WDFDEVICE dev, WDFCMRESLIST raw, WDFCMRESLIST xl)
             c->seLen = r->u.Memory.Length;
             c->se = (PUCHAR)MmMapIoSpaceEx(r->u.Memory.Start, c->seLen, PAGE_READWRITE | PAGE_NOCACHE);
             LOG("SE mem %I64X len %lX mapped=%p", r->u.Memory.Start.QuadPart, c->seLen, c->se);
+        } else if (r->Type == CmResourceTypeInterrupt && irqXl == NULL) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR rRaw = WdfCmResourceListGetDescriptor(raw, i);
+            /* QUP0 SE4 controller GSIV 0x27D is SPI4's GENI SPI IRQ in DSDT, not NT36532 GPIO39.
+             * Polled GeniXfer raises SE4 IRQ bits; only bind a touch/GPIO interrupt resource. */
+            if (rRaw != NULL && rRaw->u.Interrupt.Vector == QUP_SE4_GSIV &&
+                (r->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0) {
+                LOG("skipping GENI SE4 IRQ raw=0x%lX xl=0x%lX; polled SPI mode stays active",
+                    rRaw->u.Interrupt.Vector, r->u.Interrupt.Vector);
+            } else {
+                irqXl = r;
+                irqRaw = rRaw;
+            }
         }
+    }
+
+    if (c->se == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    if (irqXl != NULL && irqRaw != NULL) {
+        if (c->irq == NULL) {
+            WDF_INTERRUPT_CONFIG ic;
+            WDF_INTERRUPT_CONFIG_INIT(&ic, NtIrqIsr, NULL);
+            ic.InterruptRaw = irqRaw;
+            ic.InterruptTranslated = irqXl;
+            ic.AutomaticSerialization = FALSE;
+            ic.PassiveHandling = TRUE;
+            ic.EvtInterruptWorkItem = NtIrqWorkItem;
+            st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+            if (!NT_SUCCESS(st)) {
+                ic.PassiveHandling = FALSE;
+                st = WdfInterruptCreate(dev, &ic, WDF_NO_OBJECT_ATTRIBUTES, &c->irq);
+            }
+            if (NT_SUCCESS(st)) {
+                c->irqConnected = TRUE;
+                LOG("connected touch IRQ vec=0x%lX passive=%lu", irqXl->u.Interrupt.Vector, (ULONG)ic.PassiveHandling);
+            } else {
+                LOG("WdfInterruptCreate failed st=0x%08X; using timer polling", st);
+            }
+        } else {
+            c->irqConnected = TRUE;
+        }
+    }
+
+    if (c->powerCbHandle == NULL) {
+        st = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(dev),
+            &NT_GUID_CONSOLE_DISPLAY_STATE,
+            NtPowerSettingCallback,
+            dev,
+            &cbHandle);
+        if (NT_SUCCESS(st)) {
+            PVOID prev = InterlockedCompareExchangePointer(&c->powerCbHandle, cbHandle, NULL);
+            if (prev != NULL && cbHandle != NULL) {
+                PoUnregisterPowerSettingCallback(cbHandle);
+            }
+        } else {
+            LOG("PoRegisterPowerSettingCallback failed st=0x%08X", st);
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
+{
+    PDEV_CTX c = GetCtx(dev);
+    PVOID cbHandle;
+    PUCHAR se;
+
+    UNREFERENCED_PARAMETER(xl);
+
+    cbHandle = InterlockedExchangePointer(&c->powerCbHandle, NULL);
+    if (cbHandle != NULL) {
+        PoUnregisterPowerSettingCallback(cbHandle);
+    }
+
+    c->polling = FALSE;
+    if (c->poll != NULL) {
+        WdfTimerStop(c->poll, TRUE);
+    }
+    if (c->bringUpWork != NULL) {
+        WdfWorkItemFlush(c->bringUpWork);
+    }
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
+    c->started = FALSE;
+    c->fwOk = FALSE;
+    c->irqConnected = FALSE;
+    se = c->se;
+    c->se = NULL;
+    WdfWaitLockRelease(c->ioLock);
+
+    if (se != NULL) {
+        MmUnmapIoSpace(se, c->seLen);
     }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NtRelease(WDFDEVICE dev, WDFCMRESLIST xl)
-{
-    PDEV_CTX c = GetCtx(dev); UNREFERENCED_PARAMETER(xl);
-    c->polling = FALSE;
-    if (c->poll) WdfTimerStop(c->poll, TRUE);
-    if (c->se) { MmUnmapIoSpace(c->se, c->seLen); c->se = NULL; }
-    return STATUS_SUCCESS;
-}
-
+_Use_decl_annotations_
 NTSTATUS NtD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
 {
     PDEV_CTX c = GetCtx(dev);
+
     LOG("D0 exit -> D%d (polling stops)", (int)target - 1);
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
     c->polling = FALSE;
-    if (c->poll) WdfTimerStop(c->poll, TRUE);
+    NtEmitLiftReportLocked(c);
+    WdfWaitLockRelease(c->ioLock);
+
+    if (c->poll != NULL) {
+        WdfTimerStop(c->poll, TRUE);
+    }
     return STATUS_SUCCESS;
 }
 
 /* Full controller bring-up: GENI init, chip id, firmware download, reset state, FW info.
-   Used at D0 entry and by the drop-out recovery in NtPoll. Returns with c->fwOk set on success. */
-static VOID BringUp(PDEV_CTX c)
+   Caller holds c->ioLock at PASSIVE_LEVEL. Returns with c->fwOk set on success. */
+static VOID BringUp(_Inout_ PDEV_CTX c)
 {
     static const PCWSTR files[] = { L"\\SystemRoot\\System32\\drivers\\nt36532_csot.bin", L"\\SystemRoot\\System32\\drivers\\nt36532_tianma.bin" };
     UCHAR b[40]; ULONG i; NTSTATUS st;
@@ -716,25 +1121,39 @@ static VOID BringUp(PDEV_CTX c)
     }
     if (!c->fwOk) return;
 
-    CheckResetState(c, RESET_STATE_REK, 50);
+    (VOID)CheckResetState(c, RESET_STATE_REK, 50);
     RtlZeroMemory(b, sizeof(b));
-    NvtRead(c, EVENT_BUF_ADDR | EV_FWINFO, b, 38);
+    (VOID)NvtRead(c, EVENT_BUF_ADDR | EV_FWINFO, b, 38);
     c->absX = (USHORT)((b[4] << 8) | b[5]); c->absY = (USHORT)((b[6] << 8) | b[7]);
     LOG("fw info: ver=%02X ~ver=%02X x_num=%u y_num=%u abs_x=%u abs_y=%u buttons=%u cascade=%u",
         b[0], b[1], b[2], b[3], c->absX, c->absY, b[10], b[33] & 1);
     c->lastFingers = 0; c->logBudget = 0; c->deadPolls = 0;
+    c->lastScanTime = KeQueryInterruptTime();
     RtlZeroMemory(c->down, sizeof(c->down));
 }
 
+_Use_decl_annotations_
 NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
 {
     PDEV_CTX c = GetCtx(dev);
+    BOOLEAN startedPolling = FALSE;
+
     LOG("D0 entry (from D%d)", (int)prev - 1);
     if (!c->se) return STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(c->ioLock, NULL);
+    c->started = TRUE;
     BringUp(c);                        /* never fail start during bring-up */
-    if (!c->fwOk) return STATUS_SUCCESS;
-    c->polling = TRUE;
-    if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
-    LOG("polling started - touch the screen (hb build)");
+    if (c->fwOk && !c->displayOff) {
+        c->polling = TRUE;
+        c->lastScanTime = KeQueryInterruptTime();
+        if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
+        startedPolling = TRUE;
+    }
+    WdfWaitLockRelease(c->ioLock);
+
+    if (startedPolling) {
+        LOG("polling started - touch the screen (hb build)");
+    }
     return STATUS_SUCCESS;
 }

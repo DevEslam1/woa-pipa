@@ -31,6 +31,11 @@ CopyFiles = Bt_Files
 [Bt_Files]
 pipabt.sys
 
+[Bt_Inst.NT.HW]
+AddReg = Bt_HW
+
+[Bt_HW]
+HKR,,EnableLegacyBtProbe,0x00010003,0
 
 [Bt_Inst.NT.Services]
 AddService = pipabt, 0x00000002, Bt_Svc

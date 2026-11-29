@@ -17,8 +17,9 @@
 
 /*
  * IOCTL_PIPAGPU_GET_STATUS
- *   Output: PIPAGPU_STATUS containing cached boot hardware telemetry,
- *           async ZapProbeThread state, and latest ZapAuth/RemoteState fields.
+ *   Output: PIPAGPU_STATUS containing live GPUCC/GMU-CX MMIO readback (CX/GX GDSCR,
+ *           CX_HW_CTRL, FAL_INTF, FALNEXT_INTF, GMU_GENERAL_7), cached boot telemetry,
+ *           async ZapProbeThread state (including ZapMdtSize), and ZapAuth fields.
  */
 #define IOCTL_PIPAGPU_GET_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -51,6 +52,7 @@ typedef struct _PIPAGPU_STATUS {
     ULONG GmuGeneral7;          /* GMU_GENERAL_7 (0x03D7E730) */
     ULONG ScmPasSupported;      /* pas_is_supported(13) result (1 = supported, 0 = no) */
     ULONG ZapMdtStatus;         /* NTSTATUS reading a650_zap.mdt (NOT_RUN if pending) */
+    ULONG ZapMdtSize;           /* Size in bytes loaded from a650_zap.mdt (0 if not loaded) */
     ULONG ZapInitStatus;        /* Combined PAS_INIT_IMAGE(13) status/result */
     ULONG ZapMemSetupStatus;    /* Combined PAS_MEM_SETUP(13) status/result */
     ULONG ZapSegmentsLoaded;    /* Number of a650_zap loadable segments staged */
