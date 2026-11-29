@@ -7,6 +7,7 @@ under --out-dir (default: <woa-root>/staged_drivers):
     qcvss8250.mbn squashed via pil_squash, plus pipa_panel_gop_handoff.reg and
     resign_qcdx8250_win.ps1.
   - gpu_deps_pipa/: Phase 3 _DEP driver directories from kona_bsp/Drivers/.
+  - gpu_zap_fw/: Split Xiaomi a650_zap.{mdt,b00,b01,b02} firmware blobs for pipagpu.sys.
   - kona_orig_mbn/: Backup of the original Kona .mbn firmware blobs before replacement.
 """
 
@@ -26,6 +27,13 @@ if SCRIPT_DIR not in sys.path:
 import pil_squash  # noqa: E402
 
 DEFAULT_WOA_ROOT = "/run/media/eslam/linux/woa"
+
+ZAP_FW_FILES = (
+    "a650_zap.mdt",
+    "a650_zap.b00",
+    "a650_zap.b01",
+    "a650_zap.b02",
+)
 
 GPU_DEP_DIRS = (
     "SOC/TrEE",
@@ -323,7 +331,24 @@ def stage_gpu_deps(kona_root: str, out_dir: str) -> str:
     return deps_dst
 
 
-def verify_staged_outputs(qcdx_dst: str, deps_dst: str) -> None:
+def stage_gpu_zap_fw(fw_dir: str, out_dir: str) -> str:
+    gpu_fw_src = os.path.join(fw_dir, "gpu")
+    if not os.path.isdir(gpu_fw_src):
+        raise FileNotFoundError(f"Missing Xiaomi GPU firmware directory: {gpu_fw_src}")
+
+    zap_dst = os.path.join(out_dir, "gpu_zap_fw")
+    os.makedirs(zap_dst, exist_ok=True)
+    for fname in ZAP_FW_FILES:
+        src_path = os.path.join(gpu_fw_src, fname)
+        if not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
+            raise FileNotFoundError(f"Missing or empty GPU Zap firmware file: {src_path}")
+        shutil.copy2(src_path, os.path.join(zap_dst, fname))
+
+    print(f"Staged {len(ZAP_FW_FILES)} Zap firmware files ({gpu_fw_src}) -> {zap_dst}")
+    return zap_dst
+
+
+def verify_staged_outputs(qcdx_dst: str, deps_dst: str, zap_dst: str) -> None:
     required_qcdx = (
         "qcdx8250.inf",
         "qcdx8250.cat",
@@ -350,6 +375,13 @@ def verify_staged_outputs(qcdx_dst: str, deps_dst: str) -> None:
             raise RuntimeError(f"No .inf in staged _DEP dir: {d}")
         if not any(f.lower().endswith(".sys") for f in files):
             raise RuntimeError(f"No .sys in staged _DEP dir: {d}")
+
+    if not os.path.isdir(zap_dst):
+        raise RuntimeError(f"Staged Zap firmware dir missing: {zap_dst}")
+    for fname in ZAP_FW_FILES:
+        zp = os.path.join(zap_dst, fname)
+        if not os.path.isfile(zp) or os.path.getsize(zp) == 0:
+            raise RuntimeError(f"Staged Zap firmware file missing or empty: {zp}")
 
 
 def main() -> int:
@@ -383,11 +415,13 @@ def main() -> int:
 
     qcdx_dst = stage_qcdx8250(fw_dir, kona_root, out_dir)
     deps_dst = stage_gpu_deps(kona_root, out_dir)
-    verify_staged_outputs(qcdx_dst, deps_dst)
+    zap_dst = stage_gpu_zap_fw(fw_dir, out_dir)
+    verify_staged_outputs(qcdx_dst, deps_dst, zap_dst)
 
     print("\nStaging complete and verified:")
     print(f"  GPU driver : {qcdx_dst}")
     print(f"  GPU _DEPs  : {deps_dst}")
+    print(f"  GPU Zap FW : {zap_dst}")
     print("  IMPORTANT  : Run resign_qcdx8250_win.ps1 on Windows with WDK before installing qcdx8250.inf.")
     return 0
 

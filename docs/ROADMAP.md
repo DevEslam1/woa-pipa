@@ -6,10 +6,10 @@ _Last updated 2026-11-29._
 | 0: Backups / ground truth | ✅ 113 partitions + GPTs MD5-verified (kept offline, not in this repo) |
 | 1: UEFI from source | ✅ Upstream Mu-Silicium + RAM/PCIe0 (`PcieInitDxe` w/ `PARF_ECAM_BASE` + `BT_EN`/`WLAN_EN`) + Type-C/Battery patches; Segment-0 `MCFG` dynamically installed |
 | 2: Windows install + first boot | ✅ Win11 Pro 22621, unattended; Windows (`phase*.ps1`) and Linux (`scripts/linux/install_woa_pipa.py`) installers |
-| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (`--pipa-gpu`, `--pipa-pcie` incl. `PCI0._CCA=0`, `--pcie-nopep`, `--pipa-battery`, `--pipa-typec`) |
-| 3b: Kona BSP + Custom Drivers | ✅ `qcpep8250` (`qcpep.sys`), `ktz8866`, `nt36532spi` (ghost-contact & ESD fixed), `pipapwr` (SMMU `0x1C00`/`0x1C01` bypass + BT), `pipabt`, `pipausbc`, `pipabatt`, `pipafg`, `pipagpu` built & signed on ARM64 CI |
-| 3c: **PEP** | ✅ Native clock/GDSC/TLMM/RPMh rails (`GpuDisplayKeepOn`, `UsbTypecKeepOn`, `PcieKeepOn` + `LDO5_A`/`LDO9_A`, `WcnVoteLdo16a`) + Adreno GPU ICB BCMs, internal IOCTLs (`0x88882098`), `GPU0` F-state skip |
-| 4+: Peripherals | ✅ Touch/BT/Wi-Fi/Backlight/Battery paths aligned with `woa-pipa-v2` proven fixes; GPU (`pipagpu` + zap loader), Type-C & Fast-Charge (`pipausbc` + `pipabatt`) ready for hardware bring-up |
+| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (`--pipa-gpu`, `--pipa-pcie` incl. `PCI0._CCA=0`, `--pcie-nopep`, `--pipa-battery`, `--pipa-typec`, `--pipa-audio`) |
+| 3b: Kona BSP + Custom Drivers | ✅ 10 ARM64 CI drivers built & signed (`qcpep8250`, `ktz8866`, `nt36532spi`, `pipapwr`, `pipabt`, `pipausbc`, `pipabatt`, `pipafg`, `pipagpu` w/ runtime `ForceGxOn` + `\Device\PipaGpu` + `Services\pipagpu\Status`, `pipaamp` for 4x `AW88261`) |
+| 3c: **PEP** | ✅ Native clock/GDSC/TLMM/RPMh rails (`GpuDisplayKeepOn`, `UsbTypecKeepOn`, `PcieKeepOn` + `LDO5_A`/`LDO9_A`, `WcnVoteLdo16a`, `AudioKeepOn` + `TertTdmPinInit`) + Adreno GPU ICB BCMs, internal IOCTLs (`0x88882098`), `GPU0` F-state skip |
+| 4+: Peripherals | ✅ Touch/BT/Wi-Fi/Backlight/Battery paths aligned with `woa-pipa-v2` proven fixes; GPU (`pipagpu` + Zap loader + `analyze_qcdx8250.py`), Type-C & Fast-Charge (`pipausbc` + `pipabatt`), and Audio (`audio_pipa` ADSP + `pipaamp` quad `AW88261`) staged and ready for hardware bring-up |
 
 ## Next steps
 1. **PEP:** remove/adjust `\_SB.UARD` PEP config (or make BUSARB work: find/emulate the bus-arbiter/ICB provider), continue until boot completes with qcpep running.
@@ -18,7 +18,11 @@ _Last updated 2026-11-29._
 4. TLMM GPIO + Type-C off `genpass`; admin rights on the tablet install.
 5. I2C/SPI/UART → SMMU (+IORT) → PIL + ADSP/CDSP → PMIC GLINK/UCSI/battery & charging.
 6. Touch: Novatek NT36532 on QUP SE4 SPI (`0x990000`) -> `nt36532spi` + `ktz8866`.
-7. Wi-Fi (QCA6390 PCIe0 `17CB:1101`, see [`WIFI_BRINGUP_GUIDE.md`](WIFI_BRINGUP_GUIDE.md)), BT (`pipabt`), GPU (Adreno 650, see [`GPU_BRINGUP_GUIDE.md`](GPU_BRINGUP_GUIDE.md)), Type-C & Battery (`pipausbc` + `pipabatt`, see [`TYPEC_BATTERY_GUIDE.md`](TYPEC_BATTERY_GUIDE.md)), audio.
+7. **Phase 11–14 Peripheral Bring-up Guides:**
+   - Wi-Fi (QCA6390 PCIe0 `17CB:1101`) & BT (`pipabt`): see [`WIFI_BRINGUP_GUIDE.md`](WIFI_BRINGUP_GUIDE.md).
+   - GPU & Display (Adreno 650, `pipagpu` Stage 3/5 auto-staging + `Services\pipagpu\Status` + `\Device\PipaGpu` + `scripts/analyze_qcdx8250.py`): see [`GPU_BRINGUP_GUIDE.md`](GPU_BRINGUP_GUIDE.md).
+   - Type-C, PD & Battery (`pipafg`, `pipausbc`, `pipabatt`): see [`TYPEC_BATTERY_GUIDE.md`](TYPEC_BATTERY_GUIDE.md).
+   - **Phase 14 Audio** (Xiaomi-signed ADSP `qcadsp8250.mbn` at `0x8BB00000`, `4x AW88261` on `i2c1`/`i2c3` + `TERTIARY_TDM_RX_0` via `pipaamp` / `ACPI\PIPA8826` + `aw882xx_acf.bin`, `WCD9380` on `SWR1`/`SWR2` + `VA_MACRO`, `phase14_audio.ps1`, `stage_drivers_offline.py --audio`, and quick-win BT/USB-C audio): see [`AUDIO_BRINGUP_GUIDE.md`](AUDIO_BRINGUP_GUIDE.md).
 
 ## Risks
 | Risk | Mitigation |
@@ -27,4 +31,5 @@ _Last updated 2026-11-29._
 | Bad UEFI/driver | Test UEFIs with `fastboot boot`. Small driver batches with a registry snapshot. Crashed PEP boots: rebuild (`RUN_REBUILD_KNOWN_GOOD.bat`), not registry undo. |
 | PEP `.ppkg` | Never install it (CRITICAL_PROCESS_DIED loop). |
 | qcpep touching locked registers (LMh/OSM) | Bus hang → hard reset only (hold power ~8 s). |
+| Raw Kona `qcadsp8250.mbn` or uncapped amp volume | Always stage Xiaomi-signed `staged_drivers/audio_pipa` via `prepare_pipa_audio_driver.py` + `resign_adsp_ext_win.ps1`; `pipaamp` enforces `-12 dB` `InitialVolAtten` default (`EnableSpeakerAmp=0` disables amp output). |
 | Windows 24H2+ | Stay on 22621/23H2. |

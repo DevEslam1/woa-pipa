@@ -42,7 +42,17 @@ edits, but every HID was renamed QCOM25xx -> QCOM05xx, so no WOA-Project Kona BS
      adds \\_SB.IC17 (i2c17 QUP2 SE3 @0x88C000, GSIV 0x269, wrap2_s3, QUP_2, gpio52/53 in PEP0)
      freeing GSIV 0x269 from parked UR18, and appends \\_SB.REDR (PIPA5169 PS5169 @0x28, 400 kHz).
 
-Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu] [--pipa-battery] [--pipa-typec]
+  (--pipa-audio) Exposes \\_SB.I2C1 (QUP0 SE1 @0x00984000, _UID 1, GSIV 0x27A, wrap0_s1,
+     QUP_0, gpio4/5) and \\_SB.I2C3 (QUP0 SE3 @0x0098C000, _UID 3, GSIV 0x27C, wrap0_s3, QUP_0,
+     gpio119/120; GSIV 0x27C and wrap0_s3 are freed by --pipa-spi4), clears the legacy
+     \\_SB.SPI4 claim in \\_SB.ADSP.SLM1.ADCM.AUDD._CRS, and appends the 4 AW88261 smart amp
+     nodes (\\_SB.AMP0..AMP3, _HID PIPA8826, _UID 0..3). ADSP reserved memory verification:
+     pipa DTS adsp_mem (0x8BB00000, 0x2500000) fits inside UEFI MemoryMapLib "PIL Reserved"
+     (0x86200000..0x92700000); note squashed pipa qcadsp8250.mbn ELF loads at 0x89500000..
+     0x8BA00000 (0x2500000, also inside PIL Reserved), whereas Kona qcsubsys_ext_adsp8250.inf
+     defaults MemoryReservation to 0x1A00000 and qcpil8250.inf PGCM overlaps DXE Heap.
+
+Usage: make_pipa_k.py <Silicium-ACPI>/Platforms/Xiaomi/pipa/DSDT.aml <out>/DSDT.aml [--keep-uid] [--ufs-rails] [--ufs-nopep] [--ufs-dep-scm] [--pkg-fix] [--qpep-crs] [--pipa-qup] [--pipa-i2c15] [--pipa-bklt] [--pipa-spi4] [--pipa-bt] [--pipa-btpwr] [--pipa-bt-own] [--pipa-wpwr] [--pipa-pcie] [--pcie-nopep] [--pipa-gpu] [--pipa-battery] [--pipa-typec] [--pipa-audio]
 """
 import sys, re, struct
 
@@ -116,14 +126,96 @@ def aml_i2c_serial_bus_v2(addr, speed_hz, ctrl_path):
     return b'\x8e' + struct.pack('<H', len(payload)) + payload
 
 
-def aml_gpio_int_gio0(pin):
-    """Encode GpioInt(Edge, ActiveLow, Exclusive, PullUp, 0, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
+def _aml_gpio_gio0(conn_type, int_io_flags, pin_cfg, pin):
+    """Encode an ACPI GPIO Connection Descriptor targeting \\_SB.GIO0."""
     src = b'\\_SB.GIO0\x00'
-    payload = (b'\x01\x00\x01\x00\x03\x00\x01\x00\x00\x00\x00' +
+    payload = (struct.pack('<BBHHBHH', 0x01, conn_type, 0x0001, int_io_flags, pin_cfg, 0, 0) +
                struct.pack('<HBHHHH', 0x0017, 0, 0x0019, 0x0023, 0, pin) +
                src)
-    assert len(payload) == 32, f'GpioInt payload len={len(payload)}'
+    assert len(payload) == 32, f'GPIO payload len={len(payload)}'
     return b'\x8c' + struct.pack('<H', len(payload)) + payload
+
+
+def aml_gpio_int_gio0(pin):
+    """Encode GpioInt(Edge, ActiveLow, Exclusive, PullUp, 0, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
+    return _aml_gpio_gio0(0x00, 0x0003, 0x01, pin)
+
+
+def aml_gpio_io_gio0(pin):
+    """Encode GpioIo(Exclusive, PullDefault, 0, 0, IoRestrictionOutputOnly, "\\_SB.GIO0", 0, ResourceConsumer) { pin }."""
+    return _aml_gpio_gio0(0x01, 0x0002, 0x00, pin)
+
+
+def aml_dsd_props(pairs):
+    """Encode Name (_DSD, ...) with the standard ACPI Device Properties UUID."""
+    dsd_uuid = bytes.fromhex('14d8ffdaba6e8c4d8a91bc9bbf4aa301')
+    uuid_buf = aml_wrap(b'\x11', aml_const_int(len(dsd_uuid)) + dsd_uuid)
+    prop_items = b''.join(
+        aml_wrap(b'\x12', b'\x02\r' + k + b'\x00' + aml_const_int(v))
+        for k, v in pairs
+    )
+    prop_pkg = aml_wrap(b'\x12', bytes([len(pairs)]) + prop_items)
+    return b'\x08_DSD' + aml_wrap(b'\x12', b'\x02' + uuid_buf + prop_pkg)
+
+
+def aml_qup_ctrl(name4, uid, mmio_base, gsiv):
+    """Encode a QUPv3 I2C controller Device(QCOM2511) node under \\_SB."""
+    crs = aml_resource_template(
+        b'\x86\x09\x00\x01' + struct.pack('<II', mmio_base, 0x00004000) +
+        b'\x89\x06\x00\x01\x01' + struct.pack('<I', gsiv)
+    )
+    body = (
+        name4 +
+        b'\x08_HID\rQCOM2511\x00' +
+        b'\x06\\._SB_PSUB_SUB' +
+        b'\x08_UID' + aml_const_int(uid) +
+        b'\x08_DEP' + aml_wrap(b'\x12', b'\x01\\._SB_PEP0') +
+        b'\x08_CCA\x00' +
+        b'\x14\x09_STA\x00\xa4\x0a\x0f' +
+        b'\x08_CRS' + crs
+    )
+    return aml_wrap(b'\x5b\x82', body)
+
+
+def aml_qup0_bsrc_entry(dev_path, se_clk, pin0, pin1):
+    """Build a PEP0.BSRC DEVICE entry for a QUP0 I2C serial engine."""
+    def kv(k, v):
+        return aml_wrap(b'\x12', b'\x02\r' + k + b'\x00' + v)
+
+    def busarb(master, slave, ab, ib):
+        inner = (b'\x05\x0a\x03\r' + master + b'\x00\r' + slave + b'\x00' +
+                 aml_const_int(ab) + aml_const_int(ib))
+        return kv(b'BUSARB', aml_wrap(b'\x12', inner))
+
+    def tlmm(pin, st, fn, direction, pull, drv):
+        inner = (b'\x06' + aml_const_int(pin) + aml_const_int(st) + aml_const_int(fn) +
+                 aml_const_int(direction) + aml_const_int(pull) + aml_const_int(drv))
+        return kv(b'TLMMGPIO', aml_wrap(b'\x12', inner))
+
+    m_ahb = b'gcc_qupv3_wrap_0_m_ahb_clk'
+    comp = aml_wrap(b'\x12', b'\x03\rCOMPONENT\x00\x00' + kv(b'FSTATE', b'\x00'))
+    d0 = aml_wrap(b'\x12', (
+        b'\x08\rDSTATE\x00\x00' +
+        busarb(b'ICBID_MASTER_QUP_0', b'ICBID_SLAVE_EBI1', 0x0927C000, 0x0682) +
+        busarb(b'ICBID_MASTER_APPSS_PROC', b'ICBID_SLAVE_QUP_0', 0x08D24D00, 0x02FAF080) +
+        kv(b'CLOCK', aml_wrap(b'\x12', b'\x02\r' + m_ahb + b'\x00\x01')) +
+        kv(b'CLOCK', aml_wrap(b'\x12', b'\x04\r' + se_clk + b'\x00' +
+                              aml_const_int(8) + aml_const_int(19200000) + aml_const_int(4))) +
+        tlmm(pin0, 1, 1, 1, 3, 0) +
+        tlmm(pin1, 1, 1, 1, 3, 0)
+    ))
+    d1 = kv(b'DSTATE', b'\x01')
+    d2 = kv(b'DSTATE', aml_const_int(2))
+    d3 = aml_wrap(b'\x12', (
+        b'\x08\rDSTATE\x00' + aml_const_int(3) +
+        kv(b'CLOCK', aml_wrap(b'\x12', b'\x02\r' + se_clk + b'\x00' + aml_const_int(2))) +
+        kv(b'CLOCK', aml_wrap(b'\x12', b'\x02\r' + m_ahb + b'\x00' + aml_const_int(2))) +
+        busarb(b'ICBID_MASTER_APPSS_PROC', b'ICBID_SLAVE_QUP_0', 0, 0) +
+        busarb(b'ICBID_MASTER_QUP_0', b'ICBID_SLAVE_EBI1', 0, 0) +
+        tlmm(pin0, 0, 0, 0, 3, 0) +
+        tlmm(pin1, 0, 0, 0, 3, 0)
+    ))
+    return aml_wrap(b'\x12', b'\x07\rDEVICE\x00\r' + dev_path + b'\x00' + comp + d0 + d1 + d2 + d3)
 
 
 def find_device_op(b, name4, suffix=b'\x08_HID'):
@@ -790,6 +882,100 @@ def main():
         assert b'PIPA6390' not in bytes(d)
         d = bytearray(bytes(d) + wp); d[4:8] = len(d).to_bytes(4, 'little')
         print('pipa: added \\_SB.WPWR (PIPA6390)')
+    if '--pipa-audio' in sys.argv:
+        # Audio bring-up (QUP0 I2C1/I2C3 + quad AW88261 AMP0..AMP3 + AUDD SPI4 cleanup):
+        # - Keep I2C1 (0x27A) and I2C3 (0x27C) collision-free with SPI4 (moved to 0x27D / wrap0_s4 by --pipa-spi4),
+        #   I2C5 (--pipa-i2c15), I2C8 (--pipa-battery), IC10 (--pipa-qup), and IC17 (--pipa-typec).
+        # - Note ADSP memory map (0x8BB00000, 0x2500000) fits in UEFI MemoryMapLib PIL Reserved (0x86200000..0x92700000).
+        b = bytes(d)
+        assert b'I2C1\x08_HID' not in b and b'I2C3\x08_HID' not in b and b'PIPA8826' not in b, \
+            'audio I2C1/I2C3/PIPA8826 already present'
+        assert b'\\_SB.I2C1\x00' not in b and b'\\_SB.I2C3\x00' not in b, 'PEP0 I2C1/I2C3 already present'
+        assert struct.pack('<I', 0x027A) not in b, 'GSIV 0x27A already claimed'
+        if '--pipa-spi4' in sys.argv:
+            assert struct.pack('<I', 0x027C) not in b, 'GSIV 0x27C conflict (expected freed by --pipa-spi4)'
+        elif struct.pack('<I', 0x027C) in b:
+            print('pipa audio warning: GSIV 0x27C still claimed (pass --pipa-spi4 to move SPI4 to 0x27D)')
+
+        # 1. Clear Kona AUDD._CRS legacy claim on \\_SB.SPI4 (touch SPI).
+        adsp_dev, adsp_plen_off, _, _ = find_device_op(b, b'ADSP', b'\x08_DEP')
+        slm1_dev, slm1_plen_off, _, slm1_end = find_device_op(b, b'SLM1', b'\x08_ADR')
+        adcm_dev, adcm_plen_off, _, adcm_end = find_device_op(b, b'ADCM', b'\x06\\._SB_PSUB')
+        audd_dev, audd_plen_off, _, audd_end = find_device_op(b, b'AUDD', b'\x08_ADR')
+        assert adsp_dev < slm1_dev < adcm_dev < audd_dev < audd_end <= adcm_end <= slm1_end
+        crs_sig = b'_CRS\x00\x08RBUF\x11'
+        crs_sig_off = b.index(crs_sig, audd_dev, audd_end)
+        crs_op_off = b.rindex(b'\x14', audd_dev, crs_sig_off)
+        crs_plen_off = crs_op_off + 1
+        _, crs_nb = aml_dec_pkglen(b, crs_plen_off)
+        assert crs_plen_off + crs_nb == crs_sig_off
+        buf_op_off = crs_sig_off + len(crs_sig) - 1
+        assert d[buf_op_off] == 0x11
+        buf_plen, _ = aml_dec_pkglen(b, buf_op_off + 1)
+        old_buf = bytes(d[buf_op_off:buf_op_off + 1 + buf_plen])
+        assert b'\\_SB.SPI4\x00' in old_buf and old_buf.endswith(b'\x79\x00'), 'AUDD._CRS SPI4 check'
+        aml_splice_in_sb(
+            d,
+            [adsp_plen_off, slm1_plen_off, adcm_plen_off, audd_plen_off, crs_plen_off],
+            buf_op_off,
+            1 + buf_plen,
+            aml_resource_template(b''),
+        )
+
+        # 2. Add \\_SB.I2C1 and \\_SB.I2C3 to \\_SB.PEP0.BSRC.
+        qup_specs = (
+            (b'I2C1', 1, 0x00984000, 0x027A, b'gcc_qupv3_wrap0_s1_clk', 4, 5),
+            (b'I2C3', 3, 0x0098C000, 0x027C, b'gcc_qupv3_wrap0_s3_clk', 119, 120),
+        )
+        bsrc_adds = b''.join(
+            aml_qup0_bsrc_entry(b'\\_SB.' + name4, se_clk, p0, p1)
+            for name4, _, _, _, se_clk, p0, p1 in qup_specs
+        )
+        b = bytes(d)
+        pep_scope_op = b.index(b'\\._SB_PEP0\x14\x0bBSMD\x00') - 4
+        assert b[pep_scope_op] == 0x10, 'PEP0 ScopeOp'
+        pep_pkglen_off = pep_scope_op + 1
+        bsrc_name = b.index(b'\x08BSRC\x12', pep_scope_op)
+        bsrc_pkglen_off = bsrc_name + 6
+        bsrc_plen, bsrc_nb = aml_dec_pkglen(b, bsrc_pkglen_off)
+        bsrc_cnt_off = bsrc_pkglen_off + bsrc_nb
+        assert 0x08 <= d[bsrc_cnt_off] <= 0xFD, f'BSRC NumElements={d[bsrc_cnt_off]}'
+        d[bsrc_cnt_off] += len(qup_specs)
+        aml_splice_in_sb(d, [pep_pkglen_off, bsrc_pkglen_off], bsrc_pkglen_off + bsrc_plen, 0, bsrc_adds)
+
+        # 3. Expose \\_SB.I2C1 (QUP0 SE1) and \\_SB.I2C3 (QUP0 SE3).
+        for name4, uid, mmio_base, gsiv, _, _, _ in qup_specs:
+            append_sb_device(d, aml_qup_ctrl(name4, uid, mmio_base, gsiv))
+
+        # 4. Append the 4 AW88261 smart speaker amplifier nodes (ACPI\\PIPA8826, _UID 0..3).
+        amp_specs = (
+            (b'AMP0', 0, b'I2C1', 0x36, 144, 129, 0, 1),
+            (b'AMP1', 1, b'I2C1', 0x37, 62, None, 1, 1),
+            (b'AMP2', 2, b'I2C3', 0x34, 6, 7, 2, 0),
+            (b'AMP3', 3, b'I2C3', 0x35, 78, 92, 3, 0),
+        )
+        for name4, uid, ctrl4, i2c_addr, rst_gpio, int_gpio, ch, rx_slot in amp_specs:
+            crs_items = aml_i2c_serial_bus_v2(i2c_addr, 400000, b'\\_SB.' + ctrl4) + aml_gpio_io_gio0(rst_gpio)
+            if int_gpio is not None:
+                crs_items += aml_gpio_int_gio0(int_gpio)
+            dsd = aml_dsd_props((
+                (b'channel', ch),
+                (b'rx_slot', rx_slot),
+                (b'reset-gpio', rst_gpio),
+                (b'i2c-addr', i2c_addr),
+            ))
+            dep = aml_wrap(b'\x12', b'\x02\\._SB_' + ctrl4 + b'\\._SB_GIO0')
+            body = (
+                name4 +
+                b'\x08_HID\rPIPA8826\x00' +
+                b'\x08_UID' + aml_const_int(uid) +
+                b'\x08_DEP' + dep +
+                b'\x14\x09_STA\x00\xa4\x0a\x0f' +
+                b'\x08_CRS' + aml_resource_template(crs_items) +
+                dsd
+            )
+            append_sb_device(d, aml_wrap(b'\x5b\x82', body))
+        print('pipa audio: cleared AUDD->SPI4 _CRS; added I2C1 (0x984000, irq 0x27A, s1, gpio4/5), I2C3 (0x98C000, irq 0x27C, s3, gpio119/120), AMP0..AMP3 (PIPA8826)')
     d[9] = 0
     d[9] = (-sum(d)) & 0xFF
     assert sum(d) & 0xFF == 0 and len(d) == int.from_bytes(d[4:8], 'little')

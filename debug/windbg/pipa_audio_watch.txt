@@ -1,0 +1,62 @@
+.echo ===== PIPA AUDIO WATCH (Phase 14 KDNET) =====
+.echo Enabling IHVDRIVER debug prints and Audio / ADSP PIL / QUP0 / pipaamp breakpoints
+ed nt!Kd_IHVDRIVER_Mask 0xf
+
+$$ Watch QualcommPEP, I2C, GPIO, PIL, ADSP, Audio stack, and pipaamp drivers load
+sxe ld qcpep.sys
+sxe ld qci2c8250.sys
+sxe ld qcgpio8250.sys
+sxe ld qcpil8250.sys
+sxe ld qcsubsys8250.sys
+sxe ld qcslimbus8250.sys
+sxe ld qcadcm8250.sys
+sxe ld qcauddev8250.sys
+sxe ld qcaudminiport8250.sys
+sxe ld qcadsprpc8250.sys
+sxe ld qcadsprpcd8250.sys
+sxe ld pipaamp.sys
+
+$$ Physical MMIO register inspection aliases (QUP0 SE1/SE3, GCC QUP0, and TLMM_WEST Tertiary TDM)
+aS qup0vote !dd [uc] 0x00152008 L4
+aS qup0se !dd [uc] 0x0011713C L1; !dd [uc] 0x0011739C L1
+aS i2c1mmio !dd [uc] 0x00984000 L20
+aS i2c3mmio !dd [uc] 0x0098C000 L20
+aS terttdm !dd [uc] 0x0F185000 L2; !dd [uc] 0x0F186000 L2; !dd [uc] 0x0F187000 L2; !dd [uc] 0x0F189000 L2
+aS ampreset !dd [uc] 0x0F190000 L2; !dd [uc] 0x0F53E000 L2; !dd [uc] 0x0F906000 L2; !dd [uc] 0x0F94E000 L2
+
+.echo Currently loaded Qualcomm / pipaamp / Audio modules:
+lm m qc*
+lm m pipa*
+lm m portcls*
+
+.echo Breakpoints & WDF IFR helpers (run after pipaamp.sys / ADSP modules load):
+.echo   bp pipaamp!DriverEntry
+.echo   bp pipaamp!PipaAmpPrepareHardware
+.echo   bp pipaamp!PipaAmpD0Entry
+.echo   bp pipaamp!PipaAmpEvtIoDeviceControl
+.echo   !wdfkd.wdflogdump pipaamp; !wdfkd.wdflogdump qcsubsys; !wdfkd.wdflogdump qcslimbus; !wdfkd.wdflogdump qcadcm
+.echo PnP devnode checks (AW88261 amps + ADSP PIL/Audio chain):
+.echo   !devnode 0 1 ACPI\PIPA8826
+.echo   !devnode 0 1 ACPI\QCOM251B    $$ PIL (qcpil8250)
+.echo   !devnode 0 1 ACPI\QCOM251D    $$ ADSP Subsystem (qcsubsys8250 + qcsubsys_ext_adsp8250)
+.echo   !devnode 0 1 ADSP\QCOM2510    $$ Slimbus (qcslimbus8250)
+.echo   !devnode 0 1 SLM1\QCOM2524    $$ ADCM (qcadcm8250)
+.echo   !devnode 0 1 ADCM\QCOM2525    $$ Audio Device (qcauddev8250)
+.echo   !devnode 0 1 AUDD\QCOM252C    $$ Audio Miniport (qcaudminiport8250)
+.echo   !devnode 0 1 ACPI\QCOM2560    $$ FastRPC (qcadsprpc8250)
+.echo   !devnode 0 1 ACPI\QCOM258A    $$ Audio RPC Daemon (qcadsprpcd8250)
+.echo ADSP PIL & Registry configuration checks:
+.echo   !reg querykey \Registry\Machine\System\CurrentControlSet\Services\qcpep_8480\Parameters
+.echo   !reg querykey \Registry\Machine\System\CurrentControlSet\Services\pipaamp\Parameters
+.echo   !reg querykey \Registry\Machine\System\CurrentControlSet\Services\qcsubsys\Parameters
+.echo   !reg querykey \Registry\Machine\System\CurrentControlSet\Enum\ACPI\QCOM251D
+.echo   !reg querykey \Registry\Machine\System\CurrentControlSet\Enum\ACPI\PIPA8826
+.echo Physical register inspection helpers (run at break when QUP0 / TLMM clocks are active):
+.echo   GCC QUP0 Vote (0x00152008) : qup0vote    (bit11=0x800 s1_clk, bit13=0x2000 s3_clk, bit16=0x10000 s6_clk)
+.echo   GCC QUP0 SE1/3 CBCRs       : qup0se      (s1_clk=0x0011713C, s3_clk=0x0011739C; s_ahb=0x00117008)
+.echo   QUP0 SE1 i2c1 (0x00984000) : i2c1mmio    (AW88261 AMP0@0x36, AMP1@0x37; TLMM_NORTH GPIO 4/5: 0x0F904000/0x0F905000)
+.echo   QUP0 SE3 i2c3 (0x0098C000) : i2c3mmio    (AW88261 AMP2@0x34, AMP3@0x35; TLMM_NORTH GPIO 119/120: 0x0F977000/0x0F978000)
+.echo   TLMM_WEST Tertiary TDM     : terttdm     (GPIO 133=0x0F185000, 134=0x0F186000, 135=0x0F187000, 137=0x0F189000)
+.echo   AW88261 Reset GPIOs        : ampreset    (GPIO 144=0x0F190000, 62=0x0F53E000, 6=0x0F906000, 78=0x0F94E000)
+.echo Break filters armed. Press g to continue.
+g

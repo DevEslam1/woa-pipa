@@ -1,0 +1,60 @@
+;
+; pipaamp.inx - Quad Awinic AW88261 Smart Speaker Amplifier driver (Xiaomi Pad 6 / pipa)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = pipaamp.cat
+DriverVer   = 11/29/2026,1.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipaamp.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = PipaAmp_Inst, ACPI\PIPA8826
+
+[PipaAmp_Inst.NT]
+CopyFiles = PipaAmp_Files
+
+[PipaAmp_Files]
+pipaamp.sys
+
+[PipaAmp_Inst.NT.HW]
+AddReg = PipaAmp_HW
+
+[PipaAmp_HW]
+HKR,,EnableSpeakerAmp,0x00010003,1
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"
+
+[PipaAmp_Inst.NT.Services]
+AddService = pipaamp, 0x00000002, PipaAmp_Svc
+
+[PipaAmp_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pipaamp.sys
+
+[PipaAmp_Inst.NT.Wdf]
+KmdfService = pipaamp, PipaAmp_Wdf
+
+[PipaAmp_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "woa-pipa"
+Disk = "pipaamp install disk"
+Desc = "pipa Smart Speaker Amplifier (AW88261)"

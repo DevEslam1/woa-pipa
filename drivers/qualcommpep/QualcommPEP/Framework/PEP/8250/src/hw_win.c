@@ -184,11 +184,17 @@ typedef struct owners {
     BOOLEAN gpu_display_keep_on;
     BOOLEAN pcie_keep_on;
     BOOLEAN usb_typec_keep_on;
+    BOOLEAN audio_keep_on;
+    BOOLEAN tert_tdm_pin_init;
     BOOLEAN wcn_vote_ldo16a;
     BOOLEAN wcn_ldo16a_voted;
     BOOLEAN usb_ldo2a_voted;
     BOOLEAN pcie_ldo5a_voted;
     BOOLEAN pcie_ldo9a_voted;
+#if defined(PEP_TARGET_8250)
+    BOOLEAN audio_clock_voted[6];
+    BOOLEAN audio_icb_voted[2];
+#endif
     PCALLBACK_OBJECT domain_notification;
     ufs_native_scope_t ufs_native;
     group_vote_t* ufs_group_votes[2]; /* desc sets 1 and 2 */
@@ -419,6 +425,17 @@ static int is_usb_typec_clock_name(const char* name)
             strcmp(name, "usb30_prim_gdsc") == 0);
 }
 
+static int is_audio_clock_name(const char* name)
+{
+    return name &&
+           (strcmp(name, "gcc_qupv3_wrap0_s1_clk") == 0 ||
+            strcmp(name, "gcc_qupv3_wrap0_s3_clk") == 0 ||
+            strcmp(name, "gcc_qupv3_wrap_0_m_ahb_clk") == 0 ||
+            strcmp(name, "gcc_qupv3_wrap_0_s_ahb_clk") == 0 ||
+            strcmp(name, "gcc_qupv3_wrap0_core_clk") == 0 ||
+            strcmp(name, "gcc_qupv3_wrap0_core_2x_clk") == 0);
+}
+
 static int is_keep_on_clock(const owners_t* o, const gcc_clock_t* clock)
 {
     if (!o || !clock)
@@ -431,6 +448,9 @@ static int is_keep_on_clock(const owners_t* o, const gcc_clock_t* clock)
         return 1;
     if (o->usb_typec_keep_on && clock->controller == CLOCK_CTL_GCC &&
         is_usb_typec_clock_name(clock->name))
+        return 1;
+    if (o->audio_keep_on && clock->controller == CLOCK_CTL_GCC &&
+        is_audio_clock_name(clock->name))
         return 1;
     return 0;
 }
@@ -2397,6 +2417,115 @@ static int win_io_bus_withdraw(void* ctx, const char* path, const char* master, 
     owners_unlock(o);
     return ok;
 }
+
+#if defined(PEP_TARGET_8250)
+static const char* const g_audio_qup0_clocks[6] = {
+    "gcc_qupv3_wrap0_core_clk",
+    "gcc_qupv3_wrap0_core_2x_clk",
+    "gcc_qupv3_wrap_0_s_ahb_clk",
+    "gcc_qupv3_wrap_0_m_ahb_clk",
+    "gcc_qupv3_wrap0_s1_clk",
+    "gcc_qupv3_wrap0_s3_clk",
+};
+
+static const struct {
+    const char* master;
+    const char* slave;
+} g_audio_qup0_icb[2] = {
+    {"ICBID_MASTER_APPSS_PROC", "ICBID_SLAVE_QUP_0"},
+    {"ICBID_MASTER_QUP_0", "ICBID_SLAVE_EBI1"},
+};
+
+static void audio_apply_keep_on(hwio_win_ctx_t* io, owners_t* o)
+{
+    ULONG i;
+    for (i = 0u; i < (ULONG)(sizeof(g_audio_qup0_clocks) / sizeof(g_audio_qup0_clocks[0])); ++i) {
+        power_action_t act;
+        int ok;
+        RtlZeroMemory(&act, sizeof(act));
+        act.kind = POWER_CLOCK;
+        (void)RtlStringCbCopyA(act.u.clock.name, sizeof(act.u.clock.name),
+                               g_audio_qup0_clocks[i]);
+        act.u.clock.vote = 1u;
+        ok = win_io_clock_apply(io, "\\_SB.PEP0.AUD", &act);
+        o->audio_clock_voted[i] = ok ? TRUE : FALSE;
+        if (ok) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_CLOCK, "audio: clock %s vote ok=%d",
+                        g_audio_qup0_clocks[i], ok);
+        } else {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_CLOCK, "audio: clock %s vote ok=%d",
+                        g_audio_qup0_clocks[i], ok);
+        }
+    }
+    for (i = 0u; i < (ULONG)(sizeof(g_audio_qup0_icb) / sizeof(g_audio_qup0_icb[0])); ++i) {
+        power_action_t act;
+        int ok;
+        RtlZeroMemory(&act, sizeof(act));
+        act.kind = POWER_ICB;
+        (void)RtlStringCbCopyA(act.u.icb.master, sizeof(act.u.icb.master),
+                               g_audio_qup0_icb[i].master);
+        (void)RtlStringCbCopyA(act.u.icb.slave, sizeof(act.u.icb.slave),
+                               g_audio_qup0_icb[i].slave);
+        act.u.icb.average = 1000000ull;
+        act.u.icb.peak = 1000000ull;
+        ok = win_io_bus_vote(io, "\\_SB.PEP0.AUD", &act);
+        o->audio_icb_voted[i] = ok ? TRUE : FALSE;
+        if (ok) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE, "audio: ICB %s->%s vote ok=%d",
+                        g_audio_qup0_icb[i].master, g_audio_qup0_icb[i].slave, ok);
+        } else {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE, "audio: ICB %s->%s vote ok=%d",
+                        g_audio_qup0_icb[i].master, g_audio_qup0_icb[i].slave, ok);
+        }
+    }
+}
+
+static void audio_withdraw_keep_on(hwio_win_ctx_t* io, owners_t* o)
+{
+    ULONG idx = (ULONG)(sizeof(g_audio_qup0_icb) / sizeof(g_audio_qup0_icb[0]));
+    while (idx > 0u) {
+        --idx;
+        if (o->audio_icb_voted[idx]) {
+            (void)win_io_bus_withdraw(io, "\\_SB.PEP0.AUD", g_audio_qup0_icb[idx].master,
+                                      g_audio_qup0_icb[idx].slave);
+            o->audio_icb_voted[idx] = FALSE;
+        }
+    }
+    idx = (ULONG)(sizeof(g_audio_qup0_clocks) / sizeof(g_audio_qup0_clocks[0]));
+    while (idx > 0u) {
+        --idx;
+        if (o->audio_clock_voted[idx]) {
+            (void)win_io_clock_withdraw(io, "\\_SB.PEP0.AUD", g_audio_qup0_clocks[idx]);
+            o->audio_clock_voted[idx] = FALSE;
+        }
+    }
+}
+
+static void audio_init_tert_tdm_pins(hwio_win_ctx_t* io)
+{
+    /* SM8250 pipa tert_tdm (mi2s2): GPIO 133/134/135 = func 1, GPIO 137 = func 3 (not func 1 = sec_mi2s);
+     * 8 mA drive (hw field 3), bias-disable (pull=0), output-high on sck (133) and ws (135). */
+    static const tlmm_gpio_t tert_tdm_pins[4] = {
+        {133u, 1u, 1u, 1u, 0u, 3u},
+        {134u, 0u, 1u, 0u, 0u, 3u},
+        {135u, 1u, 1u, 1u, 0u, 3u},
+        {137u, 0u, 3u, 0u, 0u, 3u},
+    };
+    ULONG i;
+    for (i = 0u; i < (ULONG)(sizeof(tert_tdm_pins) / sizeof(tert_tdm_pins[0])); ++i) {
+        int ok = win_io_tlmm_cfg(io, &tert_tdm_pins[i]);
+        if (ok) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_RESOURCE,
+                        "audio: tert_tdm pin=%lu func=%lu ok=%d", (ULONG)tert_tdm_pins[i].pin,
+                        (ULONG)tert_tdm_pins[i].function, ok);
+        } else {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_RESOURCE,
+                        "audio: tert_tdm pin=%lu func=%lu ok=%d", (ULONG)tert_tdm_pins[i].pin,
+                        (ULONG)tert_tdm_pins[i].function, ok);
+        }
+    }
+}
+#endif
 
 static int win_io_bus_has_vote(void* ctx, const char* path, const char* master, const char* slave)
 {
@@ -4923,6 +5052,8 @@ static owners_t* owners_create(VOID)
     o->gpu_display_keep_on = (registry_query_u_long(L"GpuDisplayKeepOn", 1u) != 0u);
     o->pcie_keep_on = (registry_query_u_long(L"PcieKeepOn", 1u) != 0u);
     o->usb_typec_keep_on = (registry_query_u_long(L"UsbTypecKeepOn", 1u) != 0u);
+    o->audio_keep_on = (registry_query_u_long(L"AudioKeepOn", 1u) != 0u);
+    o->tert_tdm_pin_init = (registry_query_u_long(L"TertTdmPinInit", 1u) != 0u);
     o->wcn_vote_ldo16a = (registry_query_u_long(L"WcnVoteLdo16a", 1u) != 0u);
     o->display.clocks = o->gcc_io;
     o->display.clocks.read32 = dispcc_read32;
@@ -6407,6 +6538,10 @@ NTSTATUS hw_backend_win_d0_revalidate(_In_ WDFDEVICE dev)
                             "usb: rail PPP_RESOURCE_ID_LDO2_A vote (3100000uV) ok=%d", uok);
             }
         }
+        if (o->audio_keep_on)
+            audio_apply_keep_on(&inst->io, o);
+        if (o->tert_tdm_pin_init)
+            audio_init_tert_tdm_pins(&inst->io);
 #endif
         trace_report(&inst->core);
         result = STATUS_SUCCESS;
@@ -6628,6 +6763,7 @@ NTSTATUS hw_backend_win_d0_quiesce(_In_ WDFDEVICE dev)
                                                "PPP_RESOURCE_ID_LDO9_A");
                     o->pcie_ldo9a_voted = FALSE;
                 }
+                audio_withdraw_keep_on(&inst->io, o);
 #endif
                 if (!owners_lock(o)) {
                     status = STATUS_DEVICE_BUSY;

@@ -230,7 +230,8 @@ int graph_build_from_descriptors(res_graph_t* graph, const graph_desc_t* descrip
                     !strcmp(dev->path, "\\_SB.IC21")
 #if defined(PEP_TARGET_8250)
                     /* Kona QUP serial engines: COMPONENT0 with an empty F0 only (checked below). */
-                    || !strcmp(dev->path, "\\_SB.I2C5") || !strcmp(dev->path, "\\_SB.SPI4") ||
+                    || !strcmp(dev->path, "\\_SB.I2C1") || !strcmp(dev->path, "\\_SB.I2C3") ||
+                    !strcmp(dev->path, "\\_SB.I2C5") || !strcmp(dev->path, "\\_SB.SPI4") ||
                     !strcmp(dev->path, "\\_SB.I2C8") || !strcmp(dev->path, "\\_SB.IC10")
 #endif
             ;

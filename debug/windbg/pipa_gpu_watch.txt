@@ -1,8 +1,9 @@
-.echo ===== PIPA GPU WATCH (Phase 5 KDNET) =====
+.echo ===== PIPA GPU WATCH (Phase 3 & 5 KDNET) =====
 .echo Enabling IHVDRIVER debug prints and module-load breakpoints (use fastboot boot for safe testing)
 ed nt!Kd_IHVDRIVER_Mask 0xf
 
-$$ Watch Phase 3 & Phase 5 GPU/DEP kernel drivers load
+$$ Watch boot-start pipagpu helper and Phase 3 & Phase 5 GPU/DEP kernel drivers load
+sxe ld pipagpu.sys
 sxe ld qcpep.sys
 sxe ld QcTrEE8250.sys
 sxe ld qcsyscache8250.sys
@@ -17,17 +18,32 @@ $$ Physical MMIO register inspection aliases (only read clocked/powered blocks)
 aS gpucc !dd [uc] 0x3d90000 L20
 aS dispcc !dd [uc] 0xaf00000 L20
 aS gpusmmu !dd [uc] 0x3da0000 L20
+aS pipagpustat !reg querykey \Registry\Machine\System\CurrentControlSet\Services\pipagpu\Status
 
-.echo Currently loaded Qualcomm / Backlight / DirectX modules:
+.echo Currently loaded pipagpu / Qualcomm / Backlight / DirectX modules:
+lm m pipagpu
 lm m qc*
 lm m ktz*
 lm m dxg*
 
+.echo PnP & Registry telemetry helpers (run at any break):
+.echo   GPU0 devnode        : !devnode 0 1 ACPI\QCOM253A
+.echo   pipagpu service reg : !reg querykey \Registry\Machine\System\CurrentControlSet\Services\pipagpu
+.echo   pipagpu Status reg  : !reg querykey \Registry\Machine\System\CurrentControlSet\Services\pipagpu\Status
+.echo   (or alias)          : pipagpustat
+.echo   Target shell dump   : reg query HKLM\SYSTEM\CurrentControlSet\Services\pipagpu\Status /s
+.echo   pipagpu breakpoints : bp pipagpu!DriverEntry; bp pipagpu!ZapProbeThread; bp pipagpu!PipaGpuDeviceControl
+.echo   pipagpu g_Status    : dt pipagpu!_PIPAGPU_STATUS pipagpu!g_Status
+.echo   Status keys         : CxGdscrBefore/After, CxHwCtrl, GmuClkRcgCmd/CxCbcr, SmmuScr0/Idr0,
+.echo                         Mdss/MdpHwVersion, GxGdscr, ForceGxOn, FalIntf/FalNextIntf, GmuGeneral7,
+.echo                         ScmPasSupported, ZapMdt/Init/MemSetupStatus, ZapSegmentsLoaded,
+.echo                         ZapAuthStatus/Res, ZapRemoteStateStatus/Res
 .echo Physical register inspection helpers (run at any break when clock/GDSC is on):
-.echo   GPUCC  (0x03D90000) : !dd [uc] 0x3d90000 L20   (cx_gdsc=+0x106c, cx_gmu=+0x1098, cxo=+0x109c, smmu_vote=+0x5000)
+.echo   GPUCC  (0x03D90000) : !dd [uc] 0x3d90000 L20   (gx_gdsc=+0x100c, cx_gdsc=+0x106c, cx_gmu=+0x1098, cxo=+0x109c, smmu_vote=+0x5000)
 .echo   DISPCC (0x0AF00000) : !dd [uc] 0xaf00000 L20   (mdp=+0x200c, mdss_core_gdsc=+0x3000, rscc_ahb=+0x400c)
-.echo   SMMU   (0x03DA0000) : !dd [uc] 0x3da0000 L20   (MMU1 Adreno SMMU)
-.echo   KGSL   (0x03D00000) : !dd [uc] 0x3d00000 L10   | GMU (0x03D60000) : !dd [uc] 0x3d60000 L10
+.echo   SMMU   (0x03DA0000) : !dd [uc] 0x3da0000 L20   (MMU1 Adreno SMMU; DO NOT read 0x03DA6000)
+.echo   GMU CX (0x03D7E000) : !dd [uc] 0x3d7e3c0 L2; !dd [uc] 0x3d7e730 L1   (FAL_INTF, FALNEXT_INTF, GMU_GENERAL_7)
+.echo   KGSL   (0x03D00000) : !dd [uc] 0x3d00000 L10   (only when ForceGxOn=1) | GMU (0x03D6A000): !dd [uc] 0x3d6a000 L4
 .echo   Specific offsets    : !dd [uc] 0x3d9106c L4; !dd [uc] 0x3d91098 L4; !dd [uc] 0xaf0200c L4; !dd [uc] 0xaf03000 L4
 .echo Break filters armed. Press g (or wait on each sxe ld break) to trace module loads.
 g

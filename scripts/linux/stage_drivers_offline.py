@@ -27,6 +27,7 @@ DEFAULT_UNATTEND = REPO_ROOT / "scripts" / "windows" / "unattend.xml"
 DEFAULT_BATCH_BASE = REPO_ROOT / "scripts" / "windows" / "batch_base.txt"
 DEFAULT_BATCH_GPU_DEPS = REPO_ROOT / "scripts" / "windows" / "batch_gpu_deps.txt"
 DEFAULT_BATCH_TYPEC_BATTERY = REPO_ROOT / "scripts" / "windows" / "batch_typec_battery.txt"
+DEFAULT_BATCH_AUDIO = REPO_ROOT / "scripts" / "windows" / "batch_audio.txt"
 
 # Files/drivers known to break or hang pipa if injected offline
 UNSAFE_FILENAME_BLOCKLIST = {
@@ -165,6 +166,7 @@ def discover_driver_sources(
     battery_driver: str = "pipafg",
     wifi: bool = False,
     wifi_driver_dir: Optional[Path] = None,
+    audio: bool = False,
 ) -> Tuple[List[Tuple[str, Path]], List[str]]:
     """Collect (target_rel_subdir, source_dir) pairs and warnings."""
     packages: List[Tuple[str, Path]] = []
@@ -188,13 +190,19 @@ def discover_driver_sources(
                 packages.append((f"{idx:02d}_ci_{name}", cand))
             else:
                 warnings.append(f"CI driver package not found or missing .inf: {cand}")
-        pipabt_cand = base / "pipabt"
-        if pipabt_cand.is_dir() and contains_inf(pipabt_cand):
-            packages.append(("09_ci_pipabt", pipabt_cand))
         if typec_battery and battery_driver in ("pipafg", "both"):
             pipafg_cand = base / "pipafg"
             if pipafg_cand.is_dir() and contains_inf(pipafg_cand):
                 packages.append(("07_ci_pipafg", pipafg_cand))
+        if audio:
+            pipaamp_cand = base / "pipaamp"
+            if pipaamp_cand.is_dir() and contains_inf(pipaamp_cand):
+                packages.append(("08_ci_pipaamp", pipaamp_cand))
+            else:
+                warnings.append(f"CI driver package not found or missing .inf: {pipaamp_cand}")
+        pipabt_cand = base / "pipabt"
+        if pipabt_cand.is_dir() and contains_inf(pipabt_cand):
+            packages.append(("09_ci_pipabt", pipabt_cand))
 
     # 2. Kona BSP batch packages (e.g., batch_base.txt)
     if kona_drivers:
@@ -238,7 +246,31 @@ def discover_driver_sources(
                 else:
                     warnings.append(f"Type-C/Battery Kona entry missing: {cand}")
 
-    # 3. Staged GPU / _DEP packages (from scripts/prepare_pipa_gpu_driver.py)
+    # 2c. Audio Kona BSP INFs (batch_audio.txt, relative to kona_bsp/)
+    if audio:
+        if not DEFAULT_BATCH_AUDIO.is_file():
+            warnings.append(f"Audio batch file not found: {DEFAULT_BATCH_AUDIO}")
+        elif not kona_root and not kona_drivers:
+            warnings.append("--audio requested without --kona-drivers/--kona-root; skipping Kona Audio INFs")
+        else:
+            base_root = kona_root if (kona_root and kona_root.is_dir()) else kona_drivers
+            for rel in parse_batch_file(DEFAULT_BATCH_AUDIO):
+                rel_p = Path(rel)
+                cand = (base_root / rel_p) if base_root else rel_p
+                if not cand.exists() and kona_drivers and (kona_drivers / rel_p).exists():
+                    cand = kona_drivers / rel_p
+                src_dir = cand.parent if cand.suffix.lower() == ".inf" else cand
+                valid = cand.is_file() if cand.suffix.lower() == ".inf" else cand.is_dir()
+                if valid and contains_inf(src_dir):
+                    try:
+                        rel_dir = src_dir.relative_to(base_root)
+                    except ValueError:
+                        rel_dir = Path(src_dir.name)
+                    packages.append((f"18_audio/{rel_dir.as_posix()}", src_dir))
+                else:
+                    warnings.append(f"Audio Kona entry missing: {cand}")
+
+    # 3. Staged GPU / _DEP / Audio packages (from prepare_pipa_gpu_driver.py / prepare_pipa_audio_driver.py)
     if staged_dir:
         if gpu_stage in ("deps", "gpu"):
             deps_root = staged_dir / "gpu_deps_pipa"
@@ -254,12 +286,20 @@ def discover_driver_sources(
                     packages.append(("20_gpu_deps", deps_root))
             else:
                 warnings.append(f"staged gpu_deps_pipa not found under {staged_dir}")
+        if audio:
+            audio_pipa = staged_dir / "audio_pipa"
+            if audio_pipa.is_dir() and contains_inf(audio_pipa):
+                packages.append(("25_audio_adsp_pipa", audio_pipa))
+            else:
+                warnings.append(f"staged audio_pipa not found under {staged_dir}")
         if gpu_stage == "gpu":
             qcdx = staged_dir / "qcdx8250_pipa"
             if qcdx.is_dir() and contains_inf(qcdx):
                 packages.append(("30_qcdx8250_pipa", qcdx))
             else:
                 warnings.append(f"staged qcdx8250_pipa not found under {staged_dir}")
+    elif audio:
+        warnings.append("--audio requested without --staged-dir; skipping staged_drivers/audio_pipa")
 
     # 3b. QCA6390 ARM64 Wi-Fi driver (explicit --wifi-driver-dir or auto-discovered under staged_dir)
     if wifi or wifi_driver_dir:
@@ -319,9 +359,11 @@ def discover_firmware_files(
     touch_fw_dir: Optional[Path],
     bt_fw_dir: Optional[Path],
     artifacts_dir: Optional[Path] = None,
-    gpu_stage: str = "none",
+    staged_dir: Optional[Path] = None,
+    use_pipagpu: bool = False,
+    audio: bool = False,
 ) -> Tuple[List[Tuple[Path, str]], List[str]]:
-    """Find touch, Bluetooth, and GPU helper/zap firmware files expected under Windows\\System32\\drivers."""
+    """Find touch, Bluetooth, GPU helper/zap, and audio amp tuning firmware expected under Windows\\System32\\drivers."""
     found: List[Tuple[Path, str]] = []
     warnings: List[str] = []
 
@@ -367,19 +409,47 @@ def discover_firmware_files(
     if bt_dirs and ("htbtfw20.tlv" not in bt_hits or "htnv20.bin" not in bt_hits):
         warnings.append("Missing primary QCA6390 BT firmware (htbtfw20.tlv / htnv20.bin)")
 
-    if gpu_stage == "gpu":
+    if use_pipagpu:
+        pipagpu_hit: Optional[Path] = None
         if artifacts_dir:
             art_base = artifacts_dir / "pipa-drivers-arm64" if (artifacts_dir / "pipa-drivers-arm64").is_dir() else artifacts_dir
-            pipagpu_sys = art_base / "pipagpu" / "pipagpu.sys"
-            if pipagpu_sys.is_file():
-                found.append((pipagpu_sys, "pipagpu.sys"))
+            cand = art_base / "pipagpu" / "pipagpu.sys"
+            if cand.is_file():
+                pipagpu_hit = cand
+        if pipagpu_hit is not None:
+            found.append((pipagpu_hit, "pipagpu.sys"))
+        else:
+            warnings.append("pipagpu.sys not found under --artifacts-dir (expected pipagpu/pipagpu.sys)")
+
+        zap_dirs: List[Path] = []
         if firmware_dir:
-            gpu_fw = firmware_dir / "gpu"
-            if gpu_fw.is_dir():
-                for zname in ("a650_zap.mdt", "a650_zap.b00", "a650_zap.b01", "a650_zap.b02"):
-                    zcand = gpu_fw / zname
-                    if zcand.is_file():
-                        found.append((zcand, zname))
+            zap_dirs.append(firmware_dir / "gpu")
+        if staged_dir:
+            zap_dirs.append(staged_dir / "gpu_zap_fw")
+        for zname in ("a650_zap.mdt", "a650_zap.b00", "a650_zap.b01", "a650_zap.b02"):
+            zhit: Optional[Path] = None
+            for zdir in zap_dirs:
+                zcand = zdir / zname
+                if zcand.is_file():
+                    zhit = zcand
+                    break
+            if zhit is not None:
+                found.append((zhit, zname))
+            else:
+                warnings.append(f"Missing GPU Zap firmware ({zname}) in firmware_dir/gpu or staged_dir/gpu_zap_fw")
+
+    if audio:
+        acf_cands: List[Path] = []
+        if firmware_dir:
+            acf_cands.append(firmware_dir / "misc" / "aw882xx_acf.bin")
+            acf_cands.append(firmware_dir / "aw882xx_acf.bin")
+        if staged_dir:
+            acf_cands.append(staged_dir / "audio_pipa" / "aw882xx_acf.bin")
+        acf_hit = next((c for c in acf_cands if c.is_file()), None)
+        if acf_hit is not None:
+            found.append((acf_hit, "aw882xx_acf.bin"))
+        else:
+            warnings.append("Missing aw882xx_acf.bin speaker amp tuning firmware (expected in firmware_dir/misc or staged_dir/audio_pipa)")
 
     return found, warnings
 
@@ -408,6 +478,12 @@ def find_support_files(
     return cer, gop_reg
 
 
+def _reg_expand_sz_hex(value: str) -> str:
+    """Encode a string as UTF-16LE null-terminated REG_EXPAND_SZ hex(2) bytes."""
+    raw = (value + "\x00").encode("utf-16-le")
+    return "hex(2):" + ",".join(f"{b:02x}" for b in raw)
+
+
 def build_unattend_xml(
     base_unattend: Path,
     driver_windows_paths: List[str],
@@ -424,6 +500,12 @@ def build_unattend_xml(
     wifi: bool = False,
     pcie_keep_on: int = 1,
     wcn_vote_ldo16a: int = 1,
+    use_pipagpu: bool = False,
+    force_gx_on: int = 0,
+    audio: bool = False,
+    audio_keep_on: int = 1,
+    tert_tdm_pin_init: int = 1,
+    enable_speaker_amp: int = 1,
 ) -> str:
     """Build unattend.xml containing offlineServicing DriverPaths + specialize + oobeSystem."""
     if base_unattend.is_file():
@@ -547,6 +629,26 @@ def build_unattend_xml(
                 rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v WcnVoteLdo16a /t REG_DWORD /d {wcn_vote_ldo16a} /f",
             ]
         )
+    if use_pipagpu:
+        extra_sync_cmds.extend(
+            [
+                r"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipagpu /v Type /t REG_DWORD /d 1 /f",
+                r"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipagpu /v Start /t REG_DWORD /d 0 /f",
+                r"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipagpu /v ErrorControl /t REG_DWORD /d 1 /f",
+                r"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipagpu /v ImagePath /t REG_EXPAND_SZ /d \SystemRoot\System32\drivers\pipagpu.sys /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipagpu /v ForceGxOn /t REG_DWORD /d {force_gx_on} /f",
+            ]
+        )
+    if audio:
+        extra_sync_cmds.extend(
+            [
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v AudioKeepOn /t REG_DWORD /d {audio_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep\Parameters /v TertTdmPinInit /t REG_DWORD /d {tert_tdm_pin_init} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v AudioKeepOn /t REG_DWORD /d {audio_keep_on} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters /v TertTdmPinInit /t REG_DWORD /d {tert_tdm_pin_init} /f",
+                rf"reg add HKLM\SYSTEM\CurrentControlSet\Services\pipaamp\Parameters /v EnableSpeakerAmp /t REG_DWORD /d {enable_speaker_amp} /f",
+            ]
+        )
 
     for cmd in extra_sync_cmds:
         if cmd in existing_cmds:
@@ -596,7 +698,7 @@ def build_unattend_xml(
 
 def build_offline_reg_files(
     display_keep_on: int,
-    has_gpu: bool,
+    has_gpu_logs: bool,
     typec_battery: bool = False,
     battery_driver: str = "pipafg",
     usb_typec_keep_on: int = 1,
@@ -604,6 +706,12 @@ def build_offline_reg_files(
     wifi: bool = False,
     pcie_keep_on: int = 1,
     wcn_vote_ldo16a: int = 1,
+    use_pipagpu: bool = False,
+    force_gx_on: int = 0,
+    audio: bool = False,
+    audio_keep_on: int = 1,
+    tert_tdm_pin_init: int = 1,
+    enable_speaker_amp: int = 1,
 ) -> Tuple[str, str]:
     """Generate Windows Registry .reg content for SYSTEM and SOFTWARE hives."""
     sys_lines = [
@@ -628,6 +736,9 @@ def build_offline_reg_files(
     if wifi:
         sys_lines.append(f'"PcieKeepOn"=dword:{pcie_keep_on:08x}')
         sys_lines.append(f'"WcnVoteLdo16a"=dword:{wcn_vote_ldo16a:08x}')
+    if audio:
+        sys_lines.append(f'"AudioKeepOn"=dword:{audio_keep_on:08x}')
+        sys_lines.append(f'"TertTdmPinInit"=dword:{tert_tdm_pin_init:08x}')
     sys_lines.extend(
         [
             "",
@@ -640,6 +751,21 @@ def build_offline_reg_files(
     if wifi:
         sys_lines.append(f'"PcieKeepOn"=dword:{pcie_keep_on:08x}')
         sys_lines.append(f'"WcnVoteLdo16a"=dword:{wcn_vote_ldo16a:08x}')
+    if audio:
+        sys_lines.append(f'"AudioKeepOn"=dword:{audio_keep_on:08x}')
+        sys_lines.append(f'"TertTdmPinInit"=dword:{tert_tdm_pin_init:08x}')
+    if use_pipagpu:
+        sys_lines.extend(
+            [
+                "",
+                "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipagpu]",
+                '"Type"=dword:00000001',
+                '"Start"=dword:00000000',
+                '"ErrorControl"=dword:00000001',
+                f'"ImagePath"={_reg_expand_sz_hex(r"\SystemRoot\System32\drivers\pipagpu.sys")}',
+                f'"ForceGxOn"=dword:{force_gx_on:08x}',
+            ]
+        )
     if typec_battery:
         disable_batt_child = 1 if battery_driver == "kona" else 0
         sys_lines.extend(
@@ -650,6 +776,14 @@ def build_offline_reg_files(
                 "",
                 "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipapwr\\Parameters]",
                 f'"DisableBatteryChild"=dword:{disable_batt_child:08x}',
+            ]
+        )
+    if audio:
+        sys_lines.extend(
+            [
+                "",
+                "[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\pipaamp\\Parameters]",
+                f'"EnableSpeakerAmp"=dword:{enable_speaker_amp:08x}',
             ]
         )
     sys_lines.append("")
@@ -663,12 +797,14 @@ def build_offline_reg_files(
         "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run]",
         '"PipaLogs"="cmd /c C:\\\\pipa-logs\\\\dump.cmd"',
     ]
-    if has_gpu:
+    if has_gpu_logs:
         sw_lines.append('"PipaGpuLogs"="cmd /c C:\\\\pipa-logs\\\\dump_gpu.cmd"')
     if typec_battery:
         sw_lines.append('"PipaTypecBattLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_typec_battery.cmd"')
     if wifi:
         sw_lines.append('"PipaWifiLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_wifi.cmd"')
+    if audio:
+        sw_lines.append('"PipaAudioLogs"="cmd /c C:\\\\woa_pipa_check\\\\dump_audio.cmd"')
     sw_lines.append("")
     return "\r\n".join(sys_lines), "\r\n".join(sw_lines)
 
@@ -762,13 +898,71 @@ def build_dump_wifi_cmd() -> str:
     )
 
 
+def build_dump_gpu_cmd() -> str:
+    """Build C:\\pipa-logs\\dump_gpu.cmd content for Windows target."""
+    return "\r\n".join(
+        [
+            "@echo off",
+            "if not exist C:\\pipa-logs mkdir C:\\pipa-logs",
+            "echo ===== PIPA GPU DIAGNOSTICS %date% %time% ===== > C:\\pipa-logs\\gpu-last-run.txt",
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\pipagpu" /s > C:\\pipa-logs\\gpu-pipagpu-reg.txt 2>&1',
+            "sc query pipagpu > C:\\pipa-logs\\gpu-pipagpu-sc.txt 2>&1",
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\qcpep_8480\\Parameters" /s > C:\\pipa-logs\\gpu-pep-reg.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\QCDX" /s >> C:\\pipa-logs\\gpu-pep-reg.txt 2>&1',
+            "pnputil /enum-devices /class Display /drivers > C:\\pipa-logs\\gpu-display-devices.txt 2>&1",
+            "pnputil /enum-devices /problem > C:\\pipa-logs\\gpu-problem-devices.txt 2>&1",
+            "pnputil /enum-devices /drivers > C:\\pipa-logs\\gpu-all-devices.txt 2>&1",
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Display\' or @Name=\'DXGKrnl\' or @Name=\'Microsoft-Windows-Kernel-PnP\'] and (Level=1 or Level=2 or Level=3)]]" /c:80 /f:text > C:\\pipa-logs\\gpu-events.txt 2>&1',
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'DXGKrnl\']]]" /c:50 /f:text > C:\\pipa-logs\\gpu-dxgkrnl-events.txt 2>&1',
+            "dxdiag /t C:\\pipa-logs\\dxdiag.txt",
+            "echo %date% %time% >> C:\\pipa-logs\\gpu-last-run.txt",
+            "",
+        ]
+    )
+
+
+def build_dump_audio_cmd() -> str:
+    """Build C:\\woa_pipa_check\\dump_audio.cmd content for Windows target."""
+    return "\r\n".join(
+        [
+            "@echo off",
+            "if not exist C:\\woa_pipa_check mkdir C:\\woa_pipa_check",
+            "echo ===== PIPA AUDIO DIAGNOSTICS %date% %time% ===== > C:\\woa_pipa_check\\audio_last_run.txt",
+            "pnputil /enum-devices /class Media /drivers > C:\\woa_pipa_check\\audio_pnp_media.txt 2>&1",
+            "pnputil /enum-devices /class AudioEndpoint /drivers > C:\\woa_pipa_check\\audio_pnp_audioendpoint.txt 2>&1",
+            "pnputil /enum-devices /class System /drivers > C:\\woa_pipa_check\\audio_pnp_system.txt 2>&1",
+            "pnputil /enum-devices /problem > C:\\woa_pipa_check\\audio_problem_devices.txt 2>&1",
+            "pnputil /enum-devices /drivers > C:\\woa_pipa_check\\audio_all_drivers.txt 2>&1",
+            'powershell -NoProfile -Command "Get-CimInstance -ClassName Win32_SoundDevice | Format-List *" > C:\\woa_pipa_check\\audio_cim_sound.txt 2>&1',
+            "dir C:\\Windows\\System32\\drivers\\aw882xx_acf.bin > C:\\woa_pipa_check\\audio_fw_files.txt 2>&1",
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\PIPA8826" /s > C:\\woa_pipa_check\\audio_reg_pipaamp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\pipaamp" /s >> C:\\woa_pipa_check\\audio_reg_pipaamp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Services\\qcpep_8480\\Parameters" /s > C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM251B" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM251D" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM2560" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM258A" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM0190" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\QCOM2511" /s >> C:\\woa_pipa_check\\audio_reg_adsp.txt 2>&1',
+            "(for %%S in (qcpep_8480 qcPILC qcsubsys qcslimbus qcadcm qcauddev QCAUD qcadsprpc qcadsprpcd pipaamp Audiosrv AudioEndpointBuilder) do @sc query %%S) > C:\\woa_pipa_check\\audio_services_status.txt 2>&1",
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Microsoft-Windows-Kernel-PnP\'] and (Level=1 or Level=2 or Level=3)]]" /c:50 /f:text > C:\\woa_pipa_check\\audio_pnp_events.txt 2>&1',
+            'wevtutil qe System /q:"*[System[Provider[@Name=\'Microsoft-Windows-DriverFrameworks-KernelMode\']]]" /c:50 /f:text >> C:\\woa_pipa_check\\audio_pnp_events.txt 2>&1',
+            "echo %date% %time% >> C:\\woa_pipa_check\\audio_last_run.txt",
+            "",
+        ]
+    )
+
+
 def probe_hivex_genpass_cleanup(
     sys_hive: Path,
     enable_fast_charge_pump: int,
     force_genpass: bool,
     disable_battery_child: int = 0,
+    include_genpass: bool = True,
+    audio: bool = False,
+    enable_speaker_amp: int = 1,
 ) -> Optional[str]:
-    """Inspect offline SYSTEM hive for genpass/NULL QCOM257D/QCOM250D instances and PIPA2597/PIPA6390 params."""
+    """Inspect offline SYSTEM hive for genpass/NULL QCOM257D/QCOM250D instances and PIPA2597/PIPA6390/PIPA8826 params."""
     tool = shutil.which("hivexregedit")
     if not tool:
         return None
@@ -776,9 +970,16 @@ def probe_hivex_genpass_cleanup(
     cleanup_instances: List[str] = []
     pipa2597_dp_keys: List[str] = []
     pipa6390_dp_keys: List[str] = []
+    pipa8826_dp_keys: List[str] = []
     reinstall_instances: List[str] = []
 
-    for acpi_id in ("QCOM257D", "QCOM250D", "PIPA2597", "PIPA6390"):
+    acpi_ids: List[str] = []
+    if include_genpass:
+        acpi_ids.extend(("QCOM257D", "QCOM250D", "PIPA2597", "PIPA6390"))
+    if audio:
+        acpi_ids.append("PIPA8826")
+
+    for acpi_id in acpi_ids:
         sub = f"ControlSet001\\Enum\\ACPI\\{acpi_id}"
         proc = subprocess.run(
             [tool, "--export", "--prefix", "HKEY_LOCAL_MACHINE\\SYSTEM", str(sys_hive), sub],
@@ -805,6 +1006,9 @@ def probe_hivex_genpass_cleanup(
             if acpi_id == "PIPA6390":
                 pipa6390_dp_keys.append(cur_key + "\\Device Parameters")
                 return
+            if acpi_id == "PIPA8826":
+                pipa8826_dp_keys.append(cur_key + "\\Device Parameters")
+                return
             svc_raw = cur_vals.get("service", "")
             drv_raw = cur_vals.get("driver", "")
             cfg_raw = cur_vals.get("configflags", "").lower()
@@ -826,10 +1030,22 @@ def probe_hivex_genpass_cleanup(
                 cur_vals[k.strip('"').lower()] = v.strip().strip('"')
         _flush()
 
-    if not cleanup_instances and force_genpass:
-        return build_genpass_cleanup_reg()
+    if include_genpass and not cleanup_instances and force_genpass:
+        reinstall_set = {k.lower() for k in reinstall_instances}
+        for default_key in (
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM257D\\2&daba3ff&0",
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Enum\\ACPI\\QCOM250D\\0",
+        ):
+            if default_key.lower() not in reinstall_set:
+                cleanup_instances.append(default_key)
 
-    if not cleanup_instances and not reinstall_instances and not pipa2597_dp_keys and not pipa6390_dp_keys:
+    if (
+        not cleanup_instances
+        and not reinstall_instances
+        and not pipa2597_dp_keys
+        and not pipa6390_dp_keys
+        and not pipa8826_dp_keys
+    ):
         return None
 
     lines = ["Windows Registry Editor Version 5.00", ""]
@@ -853,6 +1069,8 @@ def probe_hivex_genpass_cleanup(
         lines.extend([f"[{dp_key}]", f'"EnableFastChargePump"=dword:{enable_fast_charge_pump:08x}', ""])
     for dp_key in pipa6390_dp_keys:
         lines.extend([f"[{dp_key}]", f'"DisableBatteryChild"=dword:{disable_battery_child:08x}', ""])
+    for dp_key in pipa8826_dp_keys:
+        lines.extend([f"[{dp_key}]", f'"EnableSpeakerAmp"=dword:{enable_speaker_amp:08x}', ""])
     return "\r\n".join(lines)
 
 
@@ -908,6 +1126,9 @@ def run_staging(args: argparse.Namespace) -> int:
     wifi = bool(args.wifi or args.wifi_driver_dir or args.all)
     wifi_driver_dir = Path(args.wifi_driver_dir).resolve() if args.wifi_driver_dir else None
     effective_gpu_stage = "gpu" if (args.all and args.gpu_stage == "none") else args.gpu_stage
+    use_pipagpu = (effective_gpu_stage in ("deps", "gpu")) and (not args.no_pipagpu)
+    audio = bool(args.audio or (args.all and staged_dir is not None and (staged_dir / "audio_pipa").is_dir()))
+    has_gpu_logs = effective_gpu_stage in ("deps", "gpu")
 
     execute = bool(args.apply or args.execute)
 
@@ -939,13 +1160,16 @@ def run_staging(args: argparse.Namespace) -> int:
         battery_driver=args.battery_driver,
         wifi=wifi,
         wifi_driver_dir=wifi_driver_dir,
+        audio=audio,
     )
     fw_files, fw_warnings = discover_firmware_files(
         firmware_dir,
         touch_fw_dir,
         bt_fw_dir,
         artifacts_dir=artifacts_dir,
-        gpu_stage=effective_gpu_stage,
+        staged_dir=staged_dir,
+        use_pipagpu=use_pipagpu,
+        audio=audio,
     )
     cer_path, gop_reg_path = find_support_files(artifacts_dir, staged_dir, cert_cer)
 
@@ -969,10 +1193,16 @@ def run_staging(args: argparse.Namespace) -> int:
         wifi=wifi,
         pcie_keep_on=args.pcie_keep_on,
         wcn_vote_ldo16a=args.wcn_vote_ldo16a,
+        use_pipagpu=use_pipagpu,
+        force_gx_on=args.force_gx_on,
+        audio=audio,
+        audio_keep_on=args.audio_keep_on,
+        tert_tdm_pin_init=args.tert_tdm_pin_init,
+        enable_speaker_amp=args.enable_speaker_amp,
     )
     sys_reg_txt, sw_reg_txt = build_offline_reg_files(
         display_keep_on=args.display_keep_on,
-        has_gpu=(effective_gpu_stage == "gpu"),
+        has_gpu_logs=has_gpu_logs,
         typec_battery=typec_battery,
         battery_driver=args.battery_driver,
         usb_typec_keep_on=args.usb_typec_keep_on,
@@ -980,6 +1210,12 @@ def run_staging(args: argparse.Namespace) -> int:
         wifi=wifi,
         pcie_keep_on=args.pcie_keep_on,
         wcn_vote_ldo16a=args.wcn_vote_ldo16a,
+        use_pipagpu=use_pipagpu,
+        force_gx_on=args.force_gx_on,
+        audio=audio,
+        audio_keep_on=args.audio_keep_on,
+        tert_tdm_pin_init=args.tert_tdm_pin_init,
+        enable_speaker_amp=args.enable_speaker_amp,
     )
 
     print("=== woa-pipa Offline Driver & Unattend Stager ===")
@@ -987,7 +1223,8 @@ def run_staging(args: argparse.Namespace) -> int:
     print(f"Target root    : {win_root}")
     print(f"Type-C/Battery : {'enabled' if typec_battery else 'disabled'} (battery_driver={args.battery_driver}, UsbTypecKeepOn={args.usb_typec_keep_on}, EnableFastChargePump={args.enable_fast_charge_pump})")
     print(f"Wi-Fi (PCIe0)  : {'enabled' if wifi else 'disabled'} (PcieKeepOn={args.pcie_keep_on}, WcnVoteLdo16a={args.wcn_vote_ldo16a})")
-    print(f"GPU stage      : {effective_gpu_stage}")
+    print(f"Audio          : {'enabled' if audio else 'disabled'} (AudioKeepOn={args.audio_keep_on}, TertTdmPinInit={args.tert_tdm_pin_init}, EnableSpeakerAmp={args.enable_speaker_amp})")
+    print(f"GPU stage      : {effective_gpu_stage} (pipagpu={'enabled' if use_pipagpu else 'disabled'}, ForceGxOn={args.force_gx_on})")
     print(f"Driver packages: {len(packages)}")
     for rel, src in packages:
         print(f"  - {src} -> <win>/pipa-drivers/{rel}")
@@ -1066,21 +1303,8 @@ def run_staging(args: argparse.Namespace) -> int:
         ]
     )
     (pipa_logs_dir / "dump.cmd").write_text(dump_cmd, encoding="ascii")
-    if effective_gpu_stage == "gpu":
-        dump_gpu_cmd = "\r\n".join(
-            [
-                "@echo off",
-                "if not exist C:\\pipa-logs mkdir C:\\pipa-logs",
-                "pnputil /enum-devices /class Display > C:\\pipa-logs\\gpu-display-devices.txt 2>&1",
-                "pnputil /enum-devices /problem > C:\\pipa-logs\\gpu-problem-devices.txt 2>&1",
-                "pnputil /enum-devices /drivers > C:\\pipa-logs\\gpu-all-devices.txt 2>&1",
-                "sc query pipagpu >> C:\\pipa-logs\\gpu-display-devices.txt 2>&1",
-                "dxdiag /t C:\\pipa-logs\\dxdiag.txt",
-                "echo %date% %time% > C:\\pipa-logs\\gpu-last-run.txt",
-                "",
-            ]
-        )
-        (pipa_logs_dir / "dump_gpu.cmd").write_text(dump_gpu_cmd, encoding="ascii")
+    if has_gpu_logs:
+        (pipa_logs_dir / "dump_gpu.cmd").write_text(build_dump_gpu_cmd(), encoding="ascii")
     if typec_battery:
         check_dir = win_root / "woa_pipa_check"
         check_dir.mkdir(parents=True, exist_ok=True)
@@ -1092,6 +1316,10 @@ def run_staging(args: argparse.Namespace) -> int:
         if ps1_src.is_file():
             shutil.copy2(ps1_src, check_dir / "read_pcie_status.ps1")
         (check_dir / "dump_wifi.cmd").write_text(build_dump_wifi_cmd(), encoding="ascii")
+    if audio:
+        check_dir = win_root / "woa_pipa_check"
+        check_dir.mkdir(parents=True, exist_ok=True)
+        (check_dir / "dump_audio.cmd").write_text(build_dump_audio_cmd(), encoding="ascii")
 
     if args.apply_offline_reg:
         if not shutil.which("hivexregedit"):
@@ -1106,12 +1334,15 @@ def run_staging(args: argparse.Namespace) -> int:
                         "HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\",
                     )
                     apply_hivexregedit(sys_hive, gop_txt, "HKEY_LOCAL_MACHINE\\SYSTEM")
-                if typec_battery or args.cleanup_genpass:
+                if typec_battery or args.cleanup_genpass or audio:
                     genpass_reg = probe_hivex_genpass_cleanup(
                         sys_hive,
                         enable_fast_charge_pump=args.enable_fast_charge_pump,
                         force_genpass=args.cleanup_genpass,
                         disable_battery_child=(1 if args.battery_driver == "kona" else 0),
+                        include_genpass=bool(typec_battery or args.cleanup_genpass),
+                        audio=audio,
+                        enable_speaker_amp=args.enable_speaker_amp,
                     )
                     if genpass_reg:
                         apply_hivexregedit(sys_hive, genpass_reg, "HKEY_LOCAL_MACHINE\\SYSTEM")
@@ -1141,6 +1372,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cert-cer", help="Explicit path to pipa_test_cert.cer")
     ap.add_argument("--extra-driver-dir", action="append", default=[], help="Additional driver directory to stage (repeatable)")
     ap.add_argument("--gpu-stage", choices=("none", "deps", "gpu"), default="none", help="Include staged GPU _DEP drivers ('deps') or full qcdx8250_pipa ('gpu')")
+    ap.add_argument("--no-pipagpu", action="store_true", help="Do not stage boot-start pipagpu.sys, a650_zap.*, or Services\\pipagpu during GPU deps/gpu stages")
+    ap.add_argument("--force-gx-on", type=int, choices=(0, 1), default=0, help="ForceGxOn registry value for Services\\pipagpu (default: 0)")
     ap.add_argument("--typec-battery", action="store_true", help="Include Kona Type-C/Battery INFs (batch_typec_battery.txt), custom pipausbc/pipabatt, UsbTypecKeepOn/EnableFastChargePump defaults, and dump_typec_battery.cmd")
     ap.add_argument(
         "--battery-driver",
@@ -1153,12 +1386,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--wifi", action="store_true", help="Enable QCA6390 PCIe0 Wi-Fi defaults (PcieKeepOn/WcnVoteLdo16a), auto-discover staged_drivers/qca6390_wifi_arm64, and stage read_pcie_status.ps1 + dump_wifi.cmd")
     ap.add_argument("--wifi-driver-dir", help="Explicit directory containing WHQL-signed QCA6390 (PCI\\VEN_17CB&DEV_1101) ARM64 driver package (implies --wifi)")
-    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery, --wifi, and full --gpu-stage gpu when --gpu-stage is omitted)")
+    ap.add_argument("--audio", action="store_true", help="Include Kona Audio INFs (batch_audio.txt), staged_drivers/audio_pipa, pipaamp, aw882xx_acf.bin, AudioKeepOn/TertTdmPinInit/EnableSpeakerAmp, and dump_audio.cmd")
+    ap.add_argument("--all", action="store_true", help="Stage full pipa stack (implies --typec-battery, --wifi, full --gpu-stage gpu when omitted, and --audio when staged_dir/audio_pipa exists)")
     ap.add_argument("--display-keep-on", type=int, choices=(0, 1), default=1, help="GpuDisplayKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--usb-typec-keep-on", type=int, choices=(0, 1), default=1, help="UsbTypecKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--enable-fast-charge-pump", type=int, choices=(0, 1), default=0, help="EnableFastChargePump registry value for pipabatt (default: 0, safe monitor-only)")
     ap.add_argument("--pcie-keep-on", type=int, choices=(0, 1), default=1, help="PcieKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
     ap.add_argument("--wcn-vote-ldo16a", type=int, choices=(0, 1), default=1, help="WcnVoteLdo16a registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--audio-keep-on", type=int, choices=(0, 1), default=1, help="AudioKeepOn registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--tert-tdm-pin-init", type=int, choices=(0, 1), default=1, help="TertTdmPinInit registry value for qcpep/qcpep_8480 (default: 1)")
+    ap.add_argument("--enable-speaker-amp", type=int, choices=(0, 1), default=1, help="EnableSpeakerAmp registry value for pipaamp (default: 1)")
     ap.add_argument("--cleanup-genpass", action="store_true", help="Stage/merge offline genpass.inf cleanup for ACPI\\QCOM257D and ACPI\\QCOM250D even if hivexregedit --export is unavailable")
     ap.add_argument("--unattend", help=f"Base unattend.xml template (default: {DEFAULT_UNATTEND})")
     ap.add_argument("--password", help="Override local 'pipa' account password in unattend.xml")

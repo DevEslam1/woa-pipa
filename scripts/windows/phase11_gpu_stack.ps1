@@ -1,6 +1,6 @@
 # Phase 11 (Phases 3 & 5): Safe offline injection of GPU _DEP drivers, qcpep8250, ktz8866,
-# pipa_test_cert trust, and Xiaomi-repackaged qcdx8250_pipa into tablet Windows (the 'win' GPT partition)
-# while the tablet is in UEFI Mass Storage mode (hold Vol Down at the Silicium screen).
+# boot-start pipagpu + a650_zap.{mdt,b00..b02}, pipa_test_cert trust, and Xiaomi-repackaged
+# qcdx8250_pipa into tablet Windows (the 'win' GPT partition) while in UEFI Mass Storage mode.
 # Uses pipa_disk_lib.ps1 for 128 GB / 256 GB / 512 GB 4K-sector GPT discovery, full System32\config
 # snapshot, CrashControl, SeRestorePrivilege Enum ConfigFlags=0x20 re-enumeration, and guaranteed reg unload cleanup.
 param(
@@ -8,6 +8,9 @@ param(
   [string]$Stage = 'Deps',
   [ValidateSet(0, 1)]
   [int]$DisplayKeepOn = 1,
+  [switch]$NoPipaGpu,
+  [ValidateSet(0, 1)]
+  [int]$ForceGxOn = 0,
   [string]$WorkspaceRoot = '',
   [string]$ArtifactsDir = '',
   [string]$StagedDriversDir = '',
@@ -96,6 +99,11 @@ function Invoke-RegAddSz([string]$KeyPath, [string]$ValueName, [string]$ValueDat
   if ($LASTEXITCODE -ne 0) { Fail "reg add failed on $KeyPath\$ValueName (exit $LASTEXITCODE)" }
 }
 
+function Invoke-RegAddExpandSz([string]$KeyPath, [string]$ValueName, [string]$ValueData) {
+  & reg.exe add $KeyPath /v $ValueName /t REG_EXPAND_SZ /d $ValueData /f | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "reg add failed on $KeyPath\$ValueName (exit $LASTEXITCODE)" }
+}
+
 function Find-FirstExistingDir([string[]]$Candidates) {
   foreach ($c in $Candidates) {
     if ($c -and (Test-Path $c -PathType Container)) {
@@ -122,7 +130,9 @@ function Find-DriverArtifactDir([string]$PkgName) {
   }
   $cands += @(
     (Join-Path $woaRoot "artifacts\pipa-drivers-arm64\$PkgName"),
+    (Join-Path $woaRoot "ci_artifacts\pipa-drivers-arm64\$PkgName"),
     (Join-Path $repoRoot "artifacts\pipa-drivers-arm64\$PkgName"),
+    (Join-Path $repoRoot "ci_artifacts\pipa-drivers-arm64\$PkgName"),
     (Join-Path $woaRoot "pipa-drivers-arm64\$PkgName"),
     (Join-Path $root "pipa-drivers-arm64\$PkgName"),
     (Join-Path $woaRoot $PkgName),
@@ -144,6 +154,30 @@ function Find-StagedSubDir([string]$SubName) {
   return (Find-FirstExistingDir $cands)
 }
 
+function Find-GpuZapFwDir {
+  $cands = @()
+  $stagedZap = Find-StagedSubDir 'gpu_zap_fw'
+  if ($stagedZap) { $cands += $stagedZap }
+  $cands += @(
+    (Join-Path $woaRoot 'pipa_firmware\gpu'),
+    (Join-Path $repoRoot 'pipa_firmware\gpu'),
+    (Join-Path $root 'pipa_firmware\gpu')
+  )
+  $reqFiles = @('a650_zap.mdt', 'a650_zap.b00', 'a650_zap.b01', 'a650_zap.b02')
+  foreach ($dir in $cands) {
+    if (-not $dir -or -not (Test-Path $dir -PathType Container)) { continue }
+    $allOk = $true
+    foreach ($rf in $reqFiles) {
+      if (-not (Test-Path (Join-Path $dir $rf) -PathType Leaf)) {
+        $allOk = $false
+        break
+      }
+    }
+    if ($allOk) { return (Resolve-Path $dir).Path }
+  }
+  return ''
+}
+
 function Find-CertPath([string]$Extension, [string]$ExplicitPath) {
   $fileName = "pipa_test_cert.$Extension"
   $cands = @()
@@ -154,7 +188,9 @@ function Find-CertPath([string]$Extension, [string]$ExplicitPath) {
   }
   $cands += @(
     (Join-Path $woaRoot "artifacts\pipa-drivers-arm64\$fileName"),
+    (Join-Path $woaRoot "ci_artifacts\pipa-drivers-arm64\$fileName"),
     (Join-Path $repoRoot "artifacts\pipa-drivers-arm64\$fileName"),
+    (Join-Path $repoRoot "ci_artifacts\pipa-drivers-arm64\$fileName"),
     (Join-Path $woaRoot "pipa-drivers-arm64\$fileName"),
     (Join-Path $root "pipa-drivers-arm64\$fileName"),
     (Join-Path $repoRoot $fileName),
@@ -315,7 +351,7 @@ function Import-OfflineCert([string]$CerPath) {
   $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CerPath)
   $thumb = $cert.Thumbprint.ToUpperInvariant()
   $blob = [PipaCert]::SerializeCert($cert.RawData)
-  foreach ($store in @('AuthRoot', 'TrustedPublisher')) {
+  foreach ($store in @('ROOT', 'AuthRoot', 'TrustedPublisher')) {
     $subPath = "PIPA_SW\Microsoft\SystemCertificates\$store\Certificates\$thumb"
     $k = $null
     try {
@@ -342,6 +378,60 @@ function Set-DisplayKeepOnOffline([int]$KeepOnValue) {
     Invoke-RegAddDword $paramKey 'GpuDisplayKeepOn' $KeepOnValue
   }
   Write-Host "Set GpuDisplayKeepOn=$KeepOnValue under qcpep & qcpep_8480 Parameters" -ForegroundColor Cyan
+}
+
+function Copy-PipaGpuPayloadOffline([string]$WinDriveLetter) {
+  $pipagpuDir = Find-DriverArtifactDir 'pipagpu'
+  $pipagpuSys = if ($pipagpuDir) { Join-Path $pipagpuDir 'pipagpu.sys' } else { '' }
+  if (-not $pipagpuSys -or -not (Test-Path $pipagpuSys -PathType Leaf)) {
+    Fail 'pipagpu.sys not found. Download CI artifact pipa-drivers-arm64 (pipagpu\pipagpu.sys) or pass -NoPipaGpu.'
+  }
+
+  $zapDir = Find-GpuZapFwDir
+  if (-not $zapDir) {
+    Fail 'a650_zap.{mdt,b00,b01,b02} not found under staged_drivers\gpu_zap_fw or pipa_firmware\gpu. Run prepare_pipa_gpu_driver.py or pass -NoPipaGpu.'
+  }
+
+  $drvDst = "${WinDriveLetter}:\Windows\System32\drivers"
+  New-Item -ItemType Directory -Force $drvDst | Out-Null
+  Copy-Item -Path $pipagpuSys -Destination (Join-Path $drvDst 'pipagpu.sys') -Force
+  foreach ($zf in @('a650_zap.mdt', 'a650_zap.b00', 'a650_zap.b01', 'a650_zap.b02')) {
+    Copy-Item -Path (Join-Path $zapDir $zf) -Destination (Join-Path $drvDst $zf) -Force
+  }
+  Write-Host "Staged pipagpu.sys ($pipagpuDir) + a650_zap.{mdt,b00..b02} ($zapDir) -> Windows\System32\drivers\" -ForegroundColor Green
+}
+
+function Set-PipaGpuServiceOffline([int]$ForceGxOnVal) {
+  $svcKey = 'HKLM\PIPA_SYS\ControlSet001\Services\pipagpu'
+  Invoke-RegAddDword $svcKey 'Type' 1
+  Invoke-RegAddDword $svcKey 'Start' 0
+  Invoke-RegAddDword $svcKey 'ErrorControl' 1
+  Invoke-RegAddExpandSz $svcKey 'ImagePath' '\SystemRoot\System32\drivers\pipagpu.sys'
+  Invoke-RegAddDword $svcKey 'ForceGxOn' $ForceGxOnVal
+  Write-Host "Registered boot-start Services\pipagpu (Start=0, ForceGxOn=$ForceGxOnVal)" -ForegroundColor Cyan
+}
+
+function Install-DumpGpuCmd([string]$WinDriveLetter) {
+  $logsOutDir = "${WinDriveLetter}:\pipa-logs"
+  New-Item -ItemType Directory -Force $logsOutDir | Out-Null
+  $dumpGpuCmd = @(
+    '@echo off',
+    'if not exist C:\pipa-logs mkdir C:\pipa-logs',
+    'echo ===== PIPA GPU DIAGNOSTICS %date% %time% ===== > C:\pipa-logs\gpu-last-run.txt',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\pipagpu" /s > C:\pipa-logs\gpu-pipagpu-reg.txt 2>&1',
+    'sc query pipagpu > C:\pipa-logs\gpu-pipagpu-sc.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\qcpep_8480\Parameters" /s > C:\pipa-logs\gpu-pep-reg.txt 2>&1',
+    'reg query "HKLM\SYSTEM\CurrentControlSet\Services\QCDX" /s >> C:\pipa-logs\gpu-pep-reg.txt 2>&1',
+    'pnputil /enum-devices /class Display /drivers > C:\pipa-logs\gpu-display-devices.txt 2>&1',
+    'pnputil /enum-devices /problem > C:\pipa-logs\gpu-problem-devices.txt 2>&1',
+    'pnputil /enum-devices /drivers > C:\pipa-logs\gpu-all-devices.txt 2>&1',
+    'wevtutil qe System /q:"*[System[Provider[@Name=''Display'' or @Name=''DXGKrnl'' or @Name=''Microsoft-Windows-Kernel-PnP''] and (Level=1 or Level=2 or Level=3)]]" /c:80 /f:text > C:\pipa-logs\gpu-events.txt 2>&1',
+    'wevtutil qe System /q:"*[System[Provider[@Name=''DXGKrnl'']]]" /c:50 /f:text > C:\pipa-logs\gpu-dxgkrnl-events.txt 2>&1',
+    'dxdiag /t C:\pipa-logs\dxdiag.txt',
+    'echo %date% %time% >> C:\pipa-logs\gpu-last-run.txt'
+  ) -join "`r`n"
+  Set-Content -Encoding ASCII (Join-Path $logsOutDir 'dump_gpu.cmd') ($dumpGpuCmd + "`r`n")
+  Write-Host 'Installed upgraded C:\pipa-logs\dump_gpu.cmd' -ForegroundColor Green
 }
 
 function Invoke-DismAddDriver([string]$ImageRoot, [string]$TargetPath, [string]$Label) {
@@ -441,14 +531,16 @@ try {
       Fail 'Signed ktz8866 package not found. Download CI artifact pipa-drivers-arm64 first.'
     }
 
-    # Import pipa_test_cert.cer offline so test-signed qcpep8250 & ktz8866 load at boot
+    # Import pipa_test_cert.cer offline (so qcpep8250, ktz8866 & pipagpu load at boot) and install dump_gpu.cmd autorun
+    Install-DumpGpuCmd $W
+    Mount-OfflineHive 'PIPA_SW' "$cfg\SOFTWARE"
     if ($cerPath) {
-      Mount-OfflineHive 'PIPA_SW' "$cfg\SOFTWARE"
       Import-OfflineCert $cerPath
-      Dismount-OfflineHive 'PIPA_SW'
     } else {
       Write-Host 'WARNING: pipa_test_cert.cer not found; ensure test cert is already trusted in offline SOFTWARE hive.' -ForegroundColor Yellow
     }
+    Invoke-RegAddSz 'HKLM\PIPA_SW\Microsoft\Windows\CurrentVersion\Run' 'PipaGpuLogs' 'cmd /c C:\pipa-logs\dump_gpu.cmd'
+    Dismount-OfflineHive 'PIPA_SW'
 
     # Inject Phase 3 _DEP Kona driver packages
     foreach ($rel in $depList) {
@@ -467,15 +559,24 @@ try {
     Invoke-DismAddDriver "${W}:\" $qcpepDir 'qcpep8250'
     Invoke-DismAddDriver "${W}:\" $ktzDir 'ktz8866'
 
-    # Configure CrashControl, GpuDisplayKeepOn=1, and ConfigFlags=0x20 re-enumeration
+    if (-not $NoPipaGpu) {
+      Copy-PipaGpuPayloadOffline $W
+    } else {
+      Write-Host 'NOTE: -NoPipaGpu specified; skipping pipagpu.sys + a650_zap.* staging.' -ForegroundColor Yellow
+    }
+
+    # Configure CrashControl, GpuDisplayKeepOn, optional pipagpu service, and ConfigFlags=0x20 re-enumeration
     Mount-OfflineHive 'PIPA_SYS' "$cfg\SYSTEM"
     Set-CrashControlOffline
     Set-DisplayKeepOnOffline $DisplayKeepOn
+    if (-not $NoPipaGpu) {
+      Set-PipaGpuServiceOffline $ForceGxOn
+    }
     Set-AcpiDevicesReinstall @('QCOM2576', 'QCOM258C', 'QCOM251B', 'QCOM2509', 'QCOM259B', 'QCOM2519', 'PIPA8866')
     Dismount-OfflineHive 'PIPA_SYS'
   }
   elseif ($Stage -eq 'Gpu') {
-    Write-Host "`n=== Phase 11 Stage 4/5: qcdx8250_pipa GPU Stack (DisplayKeepOn=$DisplayKeepOn) ===" -ForegroundColor Cyan
+    Write-Host "`n=== Phase 11 Stage 4/5: qcdx8250_pipa GPU Stack (DisplayKeepOn=$DisplayKeepOn, ForceGxOn=$ForceGxOn) ===" -ForegroundColor Cyan
 
     $qcdxDir = Find-StagedSubDir 'qcdx8250_pipa'
     if (-not $qcdxDir) {
@@ -522,18 +623,8 @@ try {
       Write-Host "Verified re-signed qcdx8250.cat (Thumbprint=$($catSig.SignerCertificate.Thumbprint))" -ForegroundColor Green
     }
 
-    # Import pipa_test_cert.cer into offline AuthRoot/TrustedPublisher and install dump_gpu.cmd autorun
-    New-Item -ItemType Directory -Force "${W}:\pipa-logs" | Out-Null
-    $dumpGpuCmd = @(
-      '@echo off',
-      'if not exist C:\pipa-logs mkdir C:\pipa-logs',
-      'pnputil /enum-devices /class Display > C:\pipa-logs\gpu-display-devices.txt 2>&1',
-      'pnputil /enum-devices /problem > C:\pipa-logs\gpu-problem-devices.txt 2>&1',
-      'pnputil /enum-devices /drivers > C:\pipa-logs\gpu-all-devices.txt 2>&1',
-      'dxdiag /t C:\pipa-logs\dxdiag.txt',
-      'echo %date% %time% > C:\pipa-logs\gpu-last-run.txt'
-    ) -join "`r`n"
-    Set-Content -Encoding ASCII "${W}:\pipa-logs\dump_gpu.cmd" $dumpGpuCmd
+    # Import pipa_test_cert.cer into offline ROOT/AuthRoot/TrustedPublisher and install dump_gpu.cmd autorun
+    Install-DumpGpuCmd $W
 
     Mount-OfflineHive 'PIPA_SW' "$cfg\SOFTWARE"
     Import-OfflineCert $cerPath
@@ -541,7 +632,13 @@ try {
     Dismount-OfflineHive 'PIPA_SW'
     Write-Host 'Installed C:\pipa-logs\dump_gpu.cmd autorun and offline certificate trust' -ForegroundColor Green
 
-    # Configure CrashControl, panel/GOP handoff registry, GpuDisplayKeepOn, and QCOM253A reinstall
+    if (-not $NoPipaGpu) {
+      Copy-PipaGpuPayloadOffline $W
+    } else {
+      Write-Host 'NOTE: -NoPipaGpu specified; skipping pipagpu.sys + a650_zap.* staging.' -ForegroundColor Yellow
+    }
+
+    # Configure CrashControl, panel/GOP handoff registry, GpuDisplayKeepOn, optional pipagpu service, and QCOM253A reinstall
     Mount-OfflineHive 'PIPA_SYS' "$cfg\SYSTEM"
     Set-CrashControlOffline
 
@@ -560,6 +657,9 @@ try {
     }
 
     Set-DisplayKeepOnOffline $DisplayKeepOn
+    if (-not $NoPipaGpu) {
+      Set-PipaGpuServiceOffline $ForceGxOn
+    }
     Set-AcpiDevicesReinstall @('QCOM253A')
     Dismount-OfflineHive 'PIPA_SYS'
 

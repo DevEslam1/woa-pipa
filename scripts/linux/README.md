@@ -2,7 +2,7 @@
 
 Pure-Python 3 stdlib tools for installing **Windows 11 ARM64** onto **Xiaomi Pad 6 (`pipa`, 128 GB / 256 GB / 512 GB UFS LUN0)** from Linux, Termux/recovery, or another Android/Linux device over USB Mass Storage — without needing a Windows PC.
 
-For the full end-to-end installation guide (including Windows host usage), see [`docs/INSTALLATION_GUIDE.md`](../../docs/INSTALLATION_GUIDE.md). For Adreno 650 GPU / display bring-up after base installation, see [`docs/GPU_BRINGUP_GUIDE.md`](../../docs/GPU_BRINGUP_GUIDE.md). For USB Type-C / PD / Battery bring-up, see [`docs/TYPEC_BATTERY_GUIDE.md`](../../docs/TYPEC_BATTERY_GUIDE.md). For PCIe0 / QCA6390 Wi-Fi bring-up, see [`docs/WIFI_BRINGUP_GUIDE.md`](../../docs/WIFI_BRINGUP_GUIDE.md).
+For the full end-to-end installation guide (including Windows host usage), see [`docs/INSTALLATION_GUIDE.md`](../../docs/INSTALLATION_GUIDE.md). For Adreno 650 GPU / display bring-up after base installation, see [`docs/GPU_BRINGUP_GUIDE.md`](../../docs/GPU_BRINGUP_GUIDE.md). For USB Type-C / PD / Battery bring-up, see [`docs/TYPEC_BATTERY_GUIDE.md`](../../docs/TYPEC_BATTERY_GUIDE.md). For PCIe0 / QCA6390 Wi-Fi bring-up, see [`docs/WIFI_BRINGUP_GUIDE.md`](../../docs/WIFI_BRINGUP_GUIDE.md). For Audio (ADSP + quad `AW88261` speaker amps) bring-up, see [`docs/AUDIO_BRINGUP_GUIDE.md`](../../docs/AUDIO_BRINGUP_GUIDE.md).
 
 ---
 
@@ -11,7 +11,7 @@ For the full end-to-end installation guide (including Windows host usage), see [
 | Script | Purpose | Default Safety |
 |---|---|---|
 | [`install_woa_pipa.py`](install_woa_pipa.py) | 4K-sector GPT parser/validator/splitter (`128 GB` / `256 GB` / `512 GB`), FAT32 `esp` + NTFS `win` formatting, `wimlib-imagex` apply, UEFI `bootmgfw.efi` + `BCD` setup | `--dry-run` (read-only unless `--apply` or `--execute`) |
-| [`stage_drivers_offline.py`](stage_drivers_offline.py) | Offline staging of CI drivers, Kona BSP batches, `staged_drivers`, touch/BT firmware, `unattend.xml` (`offlineServicing` `Microsoft-Windows-PnpCustomizationsNonWinPE` `DriverPaths`), and `.reg` / `hivexregedit` settings | `--dry-run` (read-only unless `--apply` or `--execute`) |
+| [`stage_drivers_offline.py`](stage_drivers_offline.py) | Offline staging of CI drivers, Kona BSP batches, `staged_drivers`, touch/BT/Zap/Audio firmware, `unattend.xml` (`offlineServicing` `Microsoft-Windows-PnpCustomizationsNonWinPE` `DriverPaths`), and `.reg` / `hivexregedit` settings | `--dry-run` (read-only unless `--apply` or `--execute`) |
 
 Both scripts set `sys.dont_write_bytecode = True`, use only Python 3 standard library modules (invoking standard Linux system tools at apply time), and never bundle proprietary binaries inside `woa-pipa/`.
 
@@ -115,22 +115,69 @@ What `--apply` does:
 
 ---
 
-## Step 4: Standalone Offline Driver / GPU / Type-C / Wi-Fi / Firmware Staging
+## Step 4: Standalone Offline Driver / GPU / Type-C / Wi-Fi / Audio / Firmware Staging
 
-You can also run `stage_drivers_offline.py` independently against any mounted Windows partition (for example, to add GPU `_DEP` drivers, `qcdx8250_pipa`, Type-C/Battery, or QCA6390 Wi-Fi later; pass `--all` to stage the full stack, `--battery-driver {pipafg,kona,both}` to choose between native `pipafg` [default] or Kona `qcbattmngr`, or `--wifi` / `--wifi-driver-dir` specifically for Wi-Fi):
+You can run `stage_drivers_offline.py` independently against any mounted Windows partition:
+
+- **GPU Stage 3 (`--gpu-stage deps`) & Stage 5 (`--gpu-stage gpu`)**:
+  - In **both** `deps` and `gpu` stages, `stage_drivers_offline.py` automatically stages `pipagpu.sys`, `a650_zap.{mdt,b00,b01,b02}` (from `--firmware-dir/gpu` or fallback `--staged-dir/gpu_zap_fw`), boot-start `Services\pipagpu` (`Start=0`, `REG_EXPAND_SZ` `ImagePath`, `ForceGxOn`), and the upgraded `C:\pipa-logs\dump_gpu.cmd` (`Run\PipaGpuLogs`).
+  - Pass `--no-pipagpu` to omit `pipagpu.sys` / `a650_zap.*` / `Services\pipagpu`, or `--force-gx-on {0,1}` (default `0`) to toggle runtime GX GDSC power-on inside `pipagpu.sys`.
+- **Audio (`--audio`)**:
+  - Stages CI `pipaamp`, Kona `batch_audio.txt` INFs (`18_audio/`), Xiaomi-signed `staged_drivers/audio_pipa` (`25_audio_adsp_pipa/`), and `aw882xx_acf.bin` -> `Windows/System32/drivers/aw882xx_acf.bin`.
+  - Configures `AudioKeepOn=1` (`--audio-keep-on {0,1}`), `TertTdmPinInit=1` (`--tert-tdm-pin-init {0,1}`) under `qcpep`/`qcpep_8480`, `EnableSpeakerAmp=1` (`--enable-speaker-amp {0,1}`) under `pipaamp` (plus `Enum\ACPI\PIPA8826\*\Device Parameters` when `--apply-offline-reg` runs), and `C:\woa_pipa_check\dump_audio.cmd` (`Run\PipaAudioLogs`).
+  - When `--all` is passed, `--audio` is enabled automatically whenever `--staged-dir/audio_pipa` exists.
+- **Type-C/Battery (`--typec-battery`) & Wi-Fi (`--wifi` / `--wifi-driver-dir`)**:
+  - Choose between native `pipafg` (`--battery-driver pipafg`, default) or Kona `qcbattmngr` (`--battery-driver kona`). Pass `--kona-root` (which covers both `Drivers/` and `Extensions/`) when staging `--audio` or `--all`.
 
 ```bash
-# Dry-run preview first
+# 1. Dry-run preview: GPU Stage 3 (_DEP + boot-start pipagpu) + Wi-Fi
 python3 -B scripts/linux/stage_drivers_offline.py \
   --win-root /mnt/pipa_win \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
   --staged-dir /path/to/staged_drivers \
-  --kona-drivers /path/to/kona_bsp/Drivers \
+  --kona-root /path/to/kona_bsp \
   --firmware-dir /path/to/pipa_firmware \
   --gpu-stage deps \
   --wifi
 
-# Apply full stack (GPU + Type-C/Battery + Wi-Fi registry/diagnostics + auto-discovered drivers)
+# 2. Apply Stage 5 GPU + pipagpu (ForceGxOn=0) with offline registry merge
+sudo python3 -B scripts/linux/stage_drivers_offline.py \
+  --win-root /mnt/pipa_win \
+  --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
+  --staged-dir /path/to/staged_drivers \
+  --kona-root /path/to/kona_bsp \
+  --firmware-dir /path/to/pipa_firmware \
+  --gpu-stage gpu \
+  --force-gx-on 0 \
+  --apply-offline-reg \
+  --apply
+
+# 3. Apply GPU Stage 3 WITHOUT pipagpu (for isolated _DEP regression testing)
+sudo python3 -B scripts/linux/stage_drivers_offline.py \
+  --win-root /mnt/pipa_win \
+  --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
+  --staged-dir /path/to/staged_drivers \
+  --kona-root /path/to/kona_bsp \
+  --gpu-stage deps \
+  --no-pipagpu \
+  --apply-offline-reg \
+  --apply
+
+# 4. Apply Phase 14 Audio only (ADSP + quad AW88261 amps + aw882xx_acf.bin)
+sudo python3 -B scripts/linux/stage_drivers_offline.py \
+  --win-root /mnt/pipa_win \
+  --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
+  --staged-dir /path/to/staged_drivers \
+  --kona-root /path/to/kona_bsp \
+  --firmware-dir /path/to/pipa_firmware \
+  --audio \
+  --audio-keep-on 1 \
+  --tert-tdm-pin-init 1 \
+  --enable-speaker-amp 1 \
+  --apply-offline-reg \
+  --apply
+
+# 5. Apply full stack (--all: Type-C/Battery + Wi-Fi + Stage 5 GPU + Audio when audio_pipa exists)
 sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --win-root /mnt/pipa_win \
   --artifacts-dir /path/to/artifacts/pipa-drivers-arm64 \
@@ -138,12 +185,15 @@ sudo python3 -B scripts/linux/stage_drivers_offline.py \
   --kona-root /path/to/kona_bsp \
   --firmware-dir /path/to/pipa_firmware \
   --all \
+  --apply-offline-reg \
   --apply
 ```
 
-Safety filters enforced automatically by `stage_drivers_offline.py`:
+Safety filters & defaults enforced automatically by `stage_drivers_offline.py`:
 - Blocks `PPMSettings-8250Profiles.wd.ppkg` (and any `.ppkg`) from being staged.
 - Skips incompatible Kona BSP packages (`qcspi8250`, `qcwlan8250`, `qcuart8250`, `qcbtfmuart8250`).
+- Never stages raw Kona `Extensions/Subsystems/Audio/qcadsp8250.mbn` — `--audio` uses Xiaomi-signed `staged_drivers/audio_pipa` produced by [`scripts/prepare_pipa_audio_driver.py`](../prepare_pipa_audio_driver.py).
+- Keeps `--force-gx-on` at `0` by default (GX GDSC stays collapsed until GMU/GPU RSC brings it up) and ensures `pipaamp` starts with a safe initial volume cap (`-12.0 dB` default in `pipaamp.sys`) unless overridden.
 - Automatically avoids duplicate Windows battery devices by skipping Kona `qcbattmngr8250`/`qcbattminiclass8250` under default `--battery-driver pipafg` (or omitting `pipafg` + setting `pipapwr\DisableBatteryChild=1` under `--battery-driver kona`).
 - Rejects AMD64-only `.inf` packages when staging `--wifi-driver-dir` / `staged_drivers/qca6390_wifi_arm64`.
 - Backs up existing `unattend.xml` (and `System32\config` when `--apply-offline-reg` is used) before editing.

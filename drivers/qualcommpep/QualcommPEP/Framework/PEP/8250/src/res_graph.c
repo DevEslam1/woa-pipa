@@ -426,7 +426,8 @@ static int reviewed_ic_f0(const graph_dev_t* d)
         !strcmp(d->path, "\\_SB.IC21"))
         return 1;
 #if defined(PEP_TARGET_8250)
-    if (!strcmp(d->path, "\\_SB.I2C5") || !strcmp(d->path, "\\_SB.SPI4") ||
+    if (!strcmp(d->path, "\\_SB.I2C1") || !strcmp(d->path, "\\_SB.I2C3") ||
+        !strcmp(d->path, "\\_SB.I2C5") || !strcmp(d->path, "\\_SB.SPI4") ||
         !strcmp(d->path, "\\_SB.I2C8") || !strcmp(d->path, "\\_SB.IC10"))
         return 1;
 #endif

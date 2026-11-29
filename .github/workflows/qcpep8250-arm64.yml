@@ -101,7 +101,7 @@ jobs:
             Select-String -Path $targetsFile -Pattern 'InfVerif' -Context 2,4 | Select-Object -First 3
           }
 
-      - name: Build all 9 ARM64 drivers
+      - name: Build all 10 ARM64 drivers
         shell: pwsh
         run: |
           $targets = @(
@@ -113,7 +113,8 @@ jobs:
             'drivers\pipausbc\pipausbc.vcxproj',
             'drivers\pipabatt\pipabatt.vcxproj',
             'drivers\pipafg\pipafg.vcxproj',
-            'drivers\pipagpu\pipagpu.vcxproj'
+            'drivers\pipagpu\pipagpu.vcxproj',
+            'drivers\pipaamp\pipaamp.vcxproj'
           )
           foreach ($proj in $targets) {
             Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
@@ -158,7 +159,8 @@ jobs:
             @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' },
             @{ Name = 'pipausbc';   Root = 'drivers\pipausbc';                      Sys = 'pipausbc.sys';   Inf = 'pipausbc.inf';   Cat = 'pipausbc.cat' },
             @{ Name = 'pipabatt';   Root = 'drivers\pipabatt';                      Sys = 'pipabatt.sys';   Inf = 'pipabatt.inf';   Cat = 'pipabatt.cat' },
-            @{ Name = 'pipafg';     Root = 'drivers\pipafg';                        Sys = 'pipafg.sys';     Inf = 'pipafg.inf';     Cat = 'pipafg.cat' }
+            @{ Name = 'pipafg';     Root = 'drivers\pipafg';                        Sys = 'pipafg.sys';     Inf = 'pipafg.inf';     Cat = 'pipafg.cat' },
+            @{ Name = 'pipaamp';    Root = 'drivers\pipaamp';                       Sys = 'pipaamp.sys';    Inf = 'pipaamp.inf';    Cat = 'pipaamp.cat' }
           )
 
           foreach ($d in $drivers) {
