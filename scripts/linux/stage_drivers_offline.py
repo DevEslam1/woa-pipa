@@ -180,6 +180,10 @@ def discover_driver_sources(
         pipabt_cand = base / "pipabt"
         if pipabt_cand.is_dir() and contains_inf(pipabt_cand):
             packages.append(("09_ci_pipabt", pipabt_cand))
+        if typec_battery:
+            pipafg_cand = base / "pipafg"
+            if pipafg_cand.is_dir() and contains_inf(pipafg_cand):
+                packages.append(("07_ci_pipafg", pipafg_cand))
 
     # 2. Kona BSP batch packages (e.g., batch_base.txt)
     if kona_drivers:
@@ -301,8 +305,10 @@ def discover_firmware_files(
     firmware_dir: Optional[Path],
     touch_fw_dir: Optional[Path],
     bt_fw_dir: Optional[Path],
+    artifacts_dir: Optional[Path] = None,
+    gpu_stage: str = "none",
 ) -> Tuple[List[Tuple[Path, str]], List[str]]:
-    """Find touch and Bluetooth firmware files expected under Windows\\System32\\drivers."""
+    """Find touch, Bluetooth, and GPU helper/zap firmware files expected under Windows\\System32\\drivers."""
     found: List[Tuple[Path, str]] = []
     warnings: List[str] = []
 
@@ -347,6 +353,20 @@ def discover_firmware_files(
             found.append((bt_hits[name], name))
     if bt_dirs and ("htbtfw20.tlv" not in bt_hits or "htnv20.bin" not in bt_hits):
         warnings.append("Missing primary QCA6390 BT firmware (htbtfw20.tlv / htnv20.bin)")
+
+    if gpu_stage == "gpu":
+        if artifacts_dir:
+            art_base = artifacts_dir / "pipa-drivers-arm64" if (artifacts_dir / "pipa-drivers-arm64").is_dir() else artifacts_dir
+            pipagpu_sys = art_base / "pipagpu" / "pipagpu.sys"
+            if pipagpu_sys.is_file():
+                found.append((pipagpu_sys, "pipagpu.sys"))
+        if firmware_dir:
+            gpu_fw = firmware_dir / "gpu"
+            if gpu_fw.is_dir():
+                for zname in ("a650_zap.mdt", "a650_zap.b00", "a650_zap.b01", "a650_zap.b02"):
+                    zcand = gpu_fw / zname
+                    if zcand.is_file():
+                        found.append((zcand, zname))
 
     return found, warnings
 
@@ -888,7 +908,13 @@ def run_staging(args: argparse.Namespace) -> int:
         wifi=wifi,
         wifi_driver_dir=wifi_driver_dir,
     )
-    fw_files, fw_warnings = discover_firmware_files(firmware_dir, touch_fw_dir, bt_fw_dir)
+    fw_files, fw_warnings = discover_firmware_files(
+        firmware_dir,
+        touch_fw_dir,
+        bt_fw_dir,
+        artifacts_dir=artifacts_dir,
+        gpu_stage=effective_gpu_stage,
+    )
     cer_path, gop_reg_path = find_support_files(artifacts_dir, staged_dir, cert_cer)
 
     driver_win_paths = [r"C:\pipa-drivers"]
@@ -1014,6 +1040,7 @@ def run_staging(args: argparse.Namespace) -> int:
                 "pnputil /enum-devices /class Display > C:\\pipa-logs\\gpu-display-devices.txt 2>&1",
                 "pnputil /enum-devices /problem > C:\\pipa-logs\\gpu-problem-devices.txt 2>&1",
                 "pnputil /enum-devices /drivers > C:\\pipa-logs\\gpu-all-devices.txt 2>&1",
+                "sc query pipagpu >> C:\\pipa-logs\\gpu-display-devices.txt 2>&1",
                 "dxdiag /t C:\\pipa-logs\\dxdiag.txt",
                 "echo %date% %time% > C:\\pipa-logs\\gpu-last-run.txt",
                 "",

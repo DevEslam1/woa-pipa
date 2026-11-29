@@ -101,7 +101,7 @@ jobs:
             Select-String -Path $targetsFile -Pattern 'InfVerif' -Context 2,4 | Select-Object -First 3
           }
 
-      - name: Build all 7 ARM64 drivers
+      - name: Build all 9 ARM64 drivers
         shell: pwsh
         run: |
           $targets = @(
@@ -111,7 +111,9 @@ jobs:
             'drivers\pipapwr\pipapwr.vcxproj',
             'drivers\pipabt\pipabt.vcxproj',
             'drivers\pipausbc\pipausbc.vcxproj',
-            'drivers\pipabatt\pipabatt.vcxproj'
+            'drivers\pipabatt\pipabatt.vcxproj',
+            'drivers\pipafg\pipafg.vcxproj',
+            'drivers\pipagpu\pipagpu.vcxproj'
           )
           foreach ($proj in $targets) {
             Write-Host "=== Building $proj (Release|ARM64, TargetPlatform=$env:WDK_VER) ==="
@@ -155,7 +157,8 @@ jobs:
             @{ Name = 'pipapwr';    Root = 'drivers\pipapwr';                       Sys = 'pipapwr.sys';    Inf = 'pipapwr.inf';    Cat = 'pipapwr.cat' },
             @{ Name = 'pipabt';     Root = 'drivers\pipabt';                        Sys = 'pipabt.sys';     Inf = 'pipabt.inf';     Cat = 'pipabt.cat' },
             @{ Name = 'pipausbc';   Root = 'drivers\pipausbc';                      Sys = 'pipausbc.sys';   Inf = 'pipausbc.inf';   Cat = 'pipausbc.cat' },
-            @{ Name = 'pipabatt';   Root = 'drivers\pipabatt';                      Sys = 'pipabatt.sys';   Inf = 'pipabatt.inf';   Cat = 'pipabatt.cat' }
+            @{ Name = 'pipabatt';   Root = 'drivers\pipabatt';                      Sys = 'pipabatt.sys';   Inf = 'pipabatt.inf';   Cat = 'pipabatt.cat' },
+            @{ Name = 'pipafg';     Root = 'drivers\pipafg';                        Sys = 'pipafg.sys';     Inf = 'pipafg.inf';     Cat = 'pipafg.cat' }
           )
 
           foreach ($d in $drivers) {
@@ -201,6 +204,23 @@ jobs:
             Write-Host "=== Staged $($d.Name) ==="
             Get-ChildItem $pkgDir | Format-Table Name,Length
           }
+
+          # Standalone boot-start WDM driver without an INF: pipagpu.sys
+          $pipagpuDir = Join-Path $outRoot 'pipagpu'
+          New-Item -ItemType Directory -Force $pipagpuDir | Out-Null
+          $pipagpuSys = Get-ChildItem 'drivers\pipagpu' -Recurse -File -Filter 'pipagpu.sys' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'ARM64' -and $_.FullName -notmatch '\\obj\\' } |
+            Select-Object -First 1
+          if (-not $pipagpuSys) {
+            $pipagpuSys = Get-ChildItem 'drivers\pipagpu' -Recurse -File -Filter 'pipagpu.sys' -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $pipagpuSys) { throw 'Missing build output pipagpu.sys under drivers\pipagpu' }
+          $pipagpuDst = Join-Path $pipagpuDir 'pipagpu.sys'
+          Copy-Item $pipagpuSys.FullName $pipagpuDst -Force
+          & $signtool.FullName sign /fd sha256 /f $certPfx /p $certPass $pipagpuDst
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed on ${pipagpuDst}: $LASTEXITCODE" }
+          Write-Host '=== Staged pipagpu (boot-start sys) ==='
+          Get-ChildItem $pipagpuDir | Format-Table Name,Length
 
           $artifactFiles = Get-ChildItem $outRoot -Recurse -File |
             Where-Object { $_.Name -notin @('MD5SUMS.txt', 'SHA256SUMS.txt') } |

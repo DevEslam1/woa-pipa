@@ -11,10 +11,10 @@ This guide documents the end-to-end architecture for bringing up **Wi-Fi 6 (`Qua
 | **Radio & Bus** | Qualcomm QCA6390 / FastConnect 6800 on **PCIe0** (`PCI\VEN_17CB&DEV_1101`), AXI window `0x60000000` (32 MB), `PARF 0x01C00000`, `QMP PHY 0x01C06000` | `ref_linux/sm8250-xiaomi-pipa-pipamainline.dts` |
 | **Control GPIOs (TLMM North)** | `WLAN_EN = GPIO 20` (active high), `PERST# = GPIO 79`, `CLKREQ# = GPIO 80` (`func pci_e0`), `WAKE# = GPIO 81` | `uefi/PcieInitDxe/PcieInitDxe.c`, `drivers/pipapwr/pipapwr.c` |
 | **PMIC RPMh Rails** | PHY: `LDO5_A (0.88 V)`, `LDO9_A (1.20 V)`; QCA6390 PMU: `LDO16_A (3.024 V vddasd)`, `SMPS4_A (1.8 V)`, `SMPS5_A (1.9 V)`, `SMPS6_A (0.95 V)`, `SMPS8_C (1.35 V)` | `drivers/qualcommpep/QualcommPEP/Framework/PEP/8250/src/hw_win.c` |
-| **UEFI Bring-up** | Drives `GPIO 20`, `pcie_0_gdsc`, 10 GCC clocks, `QMP Gen3x1 PHY`, and `DWC RC/iATU`; dynamically installs **Segment-0-only** `MCFG` if link reaches `Step >= 6` and stores `PipaPcieStatus` | `uefi/PcieInitDxe/PcieInitDxe.c`, `uefi/patches/0004-pipa-memmap-pcie0.patch` |
-| **ACPI (`DSDT`/`IORT`/`MCFG`)** | `KonaPkg` `AcpiTableUpdateLib` sets `PRP0=1` (`PCI0._STA=0x0F`); `--pipa-pcie` repoints `PCI0._DEP` `QPPX -> PEP0` and remaps PEP `gpio36 -> gpio80`; `--pcie-nopep` renames `PCI0` PEP entries to `PCIZ`; static `MCFG.aml` omitted | `acpi/make_pipa_k.py`, `acpi/pipa_k/AcpiTables.inf` |
+| **UEFI Bring-up** | Drives `BT_EN` (`GPIO 21`) & `WLAN_EN` (`GPIO 20`), `pcie_0_gdsc`, 10 GCC clocks, `QMP Gen3x1 PHY`, `PARF_SLV_ADDR_SPACE_SIZE_V2` (`0x80000000`) & `PARF_ECAM_BASE`, `DWC RC/iATU` (`50 ms` boot settle + `2 s` link poll); dynamically installs **Segment-0-only** `MCFG` at `Step >= 6` and stores `PipaPcieStatus` | `uefi/PcieInitDxe/PcieInitDxe.c`, `uefi/patches/0004-pipa-memmap-pcie0.patch` |
+| **ACPI (`DSDT`/`IORT`/`MCFG`)** | `KonaPkg` `AcpiTableUpdateLib` sets `PRP0=1` (`PCI0._STA=0x0F`); `--pipa-pcie` repoints `PCI0._DEP` `QPPX -> PEP0`, sets **`PCI0._CCA = 0`** (non-coherent DMA on PCIe0, keeping `PCI1._CCA = 1`), and remaps PEP `gpio36 -> gpio80`; `--pcie-nopep` renames `PCI0` PEP entries to `PCIZ`; static `MCFG.aml` omitted | `acpi/make_pipa_k.py`, `acpi/pipa_k/AcpiTables.inf` |
 | **QualcommPEP (`qcpep.sys`)** | `PcieKeepOn=1` protects `pcie_0_gdsc` & `gcc_pcie_0_*` clocks and votes HPM for `LDO5_A (880 mV)` + `LDO9_A (1200 mV)`; `WcnVoteLdo16a=1` votes HPM for `LDO16_A (3024 mV)` | `hw_win.c`, `acpi_resources.c` |
-| **Power Helper (`pipapwr.sys`)** | Drives `GPIO 20` (`WLAN_EN = 1`) high at start without pulsing low, preserving the UEFI-trained PCIe0 link | `drivers/pipapwr/pipapwr.c` |
+| **Power & SMMU Helper (`pipapwr.sys`)** | Maps PCIe0 APPS SMMU Stream IDs (`0x1C00` / `0x1C01`) to a free `S1_TRANS_S2_BYPASS` context bank (preventing DMA faults/CPU stalls), drives `GPIO 20`/`21` (`WLAN_EN`/`BT_EN`), and runs QCA BT transport (`WAKE_ACK` in RX DPC + H4 SCO) | `drivers/pipapwr/pipapwr.c` |
 | **Windows ARM64 Driver** | `Qualcomm Communications Inc. - Net - 1.0.1760.20` (`qcwlan6800sc8180.inf` / `qcwlan6800sc81.sys` `0xAA64` + `wlanfw20.mbn` + `m3.bin` + `bdwlan.*`) | Outside repo under `../staged_drivers/qca6390_wifi_arm64/` |
 
 ---
@@ -108,7 +108,8 @@ Offline registry parameters configured:
 
 ### Windows Runtime Issues to Watch For
 1. **`PCI\VEN_17CB&DEV_1101` enumerates but fails with `Code 10` / `Code 43` or DMA/SMMU Fault:**
-   - Check `IORT.dsl` (`0x15000000` APPS SMMU maps `Input base 0x87030000 -> Output Base 0x1C00`). Currently `PcieInitDxe.c` does not program `PARF_BDF_TO_SID_CFG` (`0x2C00`) / `PARF_SID_OFFSET` (`0x234`); if Windows rejects DMA when `qcwlan6800sc81.sys` starts, we will either program BDF-to-SID mapping in `PcieInitDxe.c` or adjust StreamID `0x1C00` handling.
+   - Both root causes verified on real `pipa` hardware (`nishant713/woa-pipa-v2` `4100238` & `5db8f70`) are now built in: `make_pipa_k.py --pipa-pcie` sets `PCI0._CCA = 0`, and `pipapwr.sys` (`SmmuMapPcie()`) maps PCIe0 Stream IDs `0x1C00` (root port) and `0x1C01` (Bus 1 Dev 0) to an APPS SMMU `S1_TRANS_S2_BYPASS` context bank (`M=0`).
+   - Verify in Device Manager / KD logs that `pipapwr.sys` loaded (`smmu: sid 1c01 -> smr...`) and that you are booting an updated `pipa_k-DSDT.aml` / UEFI image containing `PCI0._CCA = 0`.
 2. **Device shows `Code 28` (No driver installed) despite `17CB:1101` present:**
    - Inspect `C:\woa_pipa_check\wifi_reg_pci.txt` to see the exact `SUBSYS_xxxxxxxx` ID exposed by `pipa`'s QCA6390 OTP vs `SUBSYS_010817CB` in `qcwlan6800sc8180.inf`.
 3. **Adapter drops off the bus shortly after boot:**

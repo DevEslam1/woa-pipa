@@ -401,6 +401,11 @@ def main():
         assert dev > 0 and b.count(b'PCI0\x08_DEP') == 1, 'PCI0 _DEP'
         q = b.find(b'QPPX', dev, dev + 64); assert q > 0, 'PCI0 _DEP QPPX'
         d[q:q+4] = b'PEP0'
+        cca_pat = b'\x14\x08_CCA\x00\xa4\x01'
+        cca_win = b[dev:dev + 256]
+        assert cca_win.count(cca_pat) == 1, 'PCI0 _CCA'
+        cpos = dev + cca_win.index(cca_pat)
+        d[cpos + len(cca_pat) - 1] = 0
         n = 0; k = 0
         while True:
             k = bytes(d).find(b'\\_SB.PCI0\x00', k + 1)
@@ -412,7 +417,7 @@ def main():
                 if t < 0: break
                 m = re.search(rb'\x0a\x24', bytes(d[t:t + 16]))
                 if m: d[t + m.start() + 1] = 80; n += 1
-        print(f'pipa pcie: PCI0 _DEP QPPX -> PEP0, {n} PEP TLMM gpio36 -> gpio80')
+        print(f'pipa pcie: PCI0 _DEP QPPX -> PEP0, PCI0._CCA -> 0, {n} PEP TLMM gpio36 -> gpio80')
     if '--pcie-nopep' in sys.argv:
         old, new = b'\\_SB.PCI0\x00', b'\\_SB.PCIZ\x00'
         cnt = bytes(d).count(old)

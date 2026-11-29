@@ -4,12 +4,12 @@ _Last updated 2026-11-29._
 | Phase | State |
 |---|---|
 | 0: Backups / ground truth | ✅ 113 partitions + GPTs MD5-verified (kept offline, not in this repo) |
-| 1: UEFI from source | ✅ Upstream Mu-Silicium + RAM/PCIe0 (`PcieInitDxe`) + Type-C/Battery patches; Segment-0 `MCFG` dynamically installed |
+| 1: UEFI from source | ✅ Upstream Mu-Silicium + RAM/PCIe0 (`PcieInitDxe` w/ `PARF_ECAM_BASE` + `BT_EN`/`WLAN_EN`) + Type-C/Battery patches; Segment-0 `MCFG` dynamically installed |
 | 2: Windows install + first boot | ✅ Win11 Pro 22621, unattended; Windows (`phase*.ps1`) and Linux (`scripts/linux/install_woa_pipa.py`) installers |
-| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (`--pipa-gpu`, `--pipa-pcie`, `--pcie-nopep`, `--pipa-battery`, `--pipa-typec`) |
-| 3b: Kona BSP + Custom Drivers | ✅ `qcpep8250` (`qcpep.sys`), `ktz8866`, `nt36532spi`, `pipapwr`, `pipabt`, `pipausbc`, `pipabatt` built & signed on ARM64 CI |
-| 3c: **PEP** | ✅ Native clock/GDSC/TLMM/RPMh rails (`GpuDisplayKeepOn`, `UsbTypecKeepOn`, `PcieKeepOn` + `LDO5_A`/`LDO9_A`, `WcnVoteLdo16a`) |
-| 4+: Peripherals | 🔧 GPU (`docs/GPU_BRINGUP_GUIDE.md`), Type-C & Battery (`docs/TYPEC_BATTERY_GUIDE.md`), Wi-Fi PCIe0 (`docs/WIFI_BRINGUP_GUIDE.md`) ready for hardware bring-up |
+| 3a: ACPI for drivers | ✅ `pipa_k` DSDT via `acpi/make_pipa_k.py` (`--pipa-gpu`, `--pipa-pcie` incl. `PCI0._CCA=0`, `--pcie-nopep`, `--pipa-battery`, `--pipa-typec`) |
+| 3b: Kona BSP + Custom Drivers | ✅ `qcpep8250` (`qcpep.sys`), `ktz8866`, `nt36532spi` (ghost-contact & ESD fixed), `pipapwr` (SMMU `0x1C00`/`0x1C01` bypass + BT), `pipabt`, `pipausbc`, `pipabatt`, `pipafg`, `pipagpu` built & signed on ARM64 CI |
+| 3c: **PEP** | ✅ Native clock/GDSC/TLMM/RPMh rails (`GpuDisplayKeepOn`, `UsbTypecKeepOn`, `PcieKeepOn` + `LDO5_A`/`LDO9_A`, `WcnVoteLdo16a`) + Adreno GPU ICB BCMs, internal IOCTLs (`0x88882098`), `GPU0` F-state skip |
+| 4+: Peripherals | ✅ Touch/BT/Wi-Fi/Backlight/Battery paths aligned with `woa-pipa-v2` proven fixes; GPU (`pipagpu` + zap loader), Type-C & Fast-Charge (`pipausbc` + `pipabatt`) ready for hardware bring-up |
 
 ## Next steps
 1. **PEP:** remove/adjust `\_SB.UARD` PEP config (or make BUSARB work: find/emulate the bus-arbiter/ICB provider), continue until boot completes with qcpep running.

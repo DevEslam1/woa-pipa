@@ -3,9 +3,6 @@
   the QCA6390 Wi-Fi (17cb:1101) through the Kona MCFG (ECAM at 0x60000000, segment 0).
 
   The stock Android UEFI has no PcieDxe. This driver does what Linux does at boot:
-    - QCA6390 WLAN_EN on TLMM North gpio20 (+ PMU settle delay before releasing PERST#)
-    - PM8150 L5A (0.88 V) / L9A (1.2 V) PHY rails remain active from XBL/RPMh proxy-consumer init
-      (QcomPkg provides no PMIC VREG/NPA protocol header in this tree)
     - clocks / GDSC / PHY reset through the Xiaomi ClockDxe (EFI_CLOCK_PROTOCOL, names as in its strings)
     - QMP gen3x1 PHY init      (drivers/phy/qualcomm/phy-qcom-qmp-pcie.c, sm8250 tables, see PhyTable.h)
     - PARF/controller init     (drivers/pci/controller/dwc/pcie-qcom.c, qcom_pcie_init_2_7_0 / 1_9_0 ops)
@@ -53,6 +50,11 @@ typedef struct { UINT16 Off; UINT8 Val; } PHY_REG;
 #define PARF_LTSSM                     0x1B0
 #define PARF_DBI_BASE_ADDR_V2          0x350
 #define PARF_DBI_BASE_ADDR_V2_HI       0x354
+#define PARF_SLV_ADDR_SPACE_SIZE_V2    0x358
+#define PARF_SLV_ADDR_SPACE_SIZE_V2_HI 0x35C
+#define SLV_ADDR_SPACE_SZ              0x80000000ULL
+#define PARF_ECAM_BASE                 0x380
+#define PARF_ECAM_BASE_HI              0x384
 #define PARF_ATU_BASE_ADDR             0x634
 #define PARF_ATU_BASE_ADDR_HI          0x638
 #define PARF_DEVICE_TYPE               0x1000
@@ -174,17 +176,17 @@ STATIC VOID PcieInit (VOID)
   UINTN  Id, i;
   UINT32 Cap, T;
 
-  /* 1. pins: hold PERST# low, assert QCA6390 WLAN_EN (gpio20) high + settle, CLKREQ# = pci_e0, WAKE# pull-up.
-     Note: QcomPkg in this tree provides no PMIC regulator/NPA protocol header (only EFIPmicPon.h /
-     EFIPmicVersion.h); PM8150 L5A (0.88 V) and L9A (1.2 V) stay active via XBL/RPMh proxy-consumer. */
-  Tlmm (79, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* gpio79 PERST#: pull-down, 2 mA, output low */
-  Tlmm (20, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* gpio20 WLAN_EN: pull-up, 16 mA, output high */
-  gBS->Stall (25000);                               /* >=20 ms QCA6390 PMU power-on settle */
-  Tlmm (80, 0x3 | (1 << 2), -1);                    /* gpio80 CLKREQ#: pci_e0, pull-up */
-  Tlmm (81, 0x3, -1);                               /* gpio81 WAKE#: gpio input, pull-up */
-  DEBUG ((EFI_D_ERROR, "PcieInit: wlan_en ctl=%08x io=%08x\n",
-          MmioRead32 ((UINTN)(TLMM_NORTH + 0x1000ULL * 20)),
-          MmioRead32 ((UINTN)(TLMM_NORTH + 0x1000ULL * 20 + 4))));
+  /* 1. pins: PERST# asserted (low), CLKREQ# = pci_e0, WAKE# input pull-up */
+  Tlmm (79, 0x1 | (0 << 2) | (0 << 6) | BIT9, 0);  /* gpio, pull-down, 2 mA, output low */
+  Tlmm (80, 0x3 | (1 << 2), -1);                    /* pci_e0, pull-up */
+  Tlmm (81, 0x3, -1);                               /* gpio input, pull-up */
+
+  /* Power up QCA6390 PMU and radio: BT_EN (gpio21) and WLAN_EN (gpio20) */
+  Tlmm (21, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* BT_EN: gpio, pull-up, 16 mA, output high */
+  gBS->Stall (20000);                               /* 20 ms */
+  Tlmm (20, 0x3 | (0 << 2) | (7 << 6) | BIT9, 1);  /* WLAN_EN: gpio, pull-up, 16 mA, output high */
+  gBS->Stall (20000);                               /* 20 ms */
+  DEBUG ((EFI_D_ERROR, "PcieInit: QCA6390 power-on (gpio20/21 high)\n"));
   mSt.Step = 1;
   STOP_IF (1);
 
@@ -254,6 +256,10 @@ STATIC VOID PcieInit (VOID)
   MmioWrite32 ((UINTN)(PARF_BASE + PARF_DBI_BASE_ADDR_V2_HI), 0);
   MmioWrite32 ((UINTN)(PARF_BASE + PARF_ATU_BASE_ADDR),       (UINT32)ATU_BASE);
   MmioWrite32 ((UINTN)(PARF_BASE + PARF_ATU_BASE_ADDR_HI),    0);
+  MmioWrite32 ((UINTN)(PARF_BASE + PARF_SLV_ADDR_SPACE_SIZE_V2), 0);
+  MmioWrite32 ((UINTN)(PARF_BASE + PARF_SLV_ADDR_SPACE_SIZE_V2_HI), (UINT32)SLV_ADDR_SPACE_SZ);
+  MmioWrite32 ((UINTN)(PARF_BASE + PARF_ECAM_BASE),           (UINT32)DBI_BASE);
+  MmioWrite32 ((UINTN)(PARF_BASE + PARF_ECAM_BASE_HI),        0);
   MmioAnd32 ((UINTN)(PARF_BASE + PARF_SYS_CTRL), ~BIT29);                /* MAC_PHY_POWERDOWN_IN_P2_D_MUX_EN */
   MmioOr32 ((UINTN)(PARF_BASE + PARF_MHI_CLOCK_RESET_CTRL), BIT4);       /* BYPASS */
   MmioAnd32 ((UINTN)(PARF_BASE + PARF_PM_CTRL), ~BIT5);                  /* allow L1 */
@@ -285,6 +291,7 @@ STATIC VOID PcieInit (VOID)
   STOP_IF (4);
 
   /* 5. DWC root complex setup (dw_pcie_setup_rc subset) */
+  DEBUG ((EFI_D_ERROR, "PcieInit: DBI_BASE read pre: %08x\n", MmioRead32 ((UINTN)DBI_BASE)));
   MmioOr32 ((UINTN)(DBI_BASE + DBI_MISC_CONTROL_1), BIT0);               /* DBI RO write enable */
   MmioWrite32 ((UINTN)(DBI_BASE + 0x10), 0x00000004);                    /* BAR0: 64-bit mem, unused */
   MmioWrite32 ((UINTN)(DBI_BASE + 0x14), 0);
@@ -292,6 +299,7 @@ STATIC VOID PcieInit (VOID)
   MmioWrite16 ((UINTN)(DBI_BASE + 0x0A), 0x0604);                        /* class: PCI-PCI bridge */
   MmioOr32 ((UINTN)(DBI_BASE + 0x04), BIT0 | BIT1 | BIT2 | BIT8);        /* IO, MEM, bus master, SERR */
   Cap = FindPcieCap ();
+  DEBUG ((EFI_D_ERROR, "PcieInit: Cap %x DBI 0: %08x\n", Cap, MmioRead32 ((UINTN)DBI_BASE)));
   if (Cap) {                                                             /* qcom_pcie_clear_hpc / aspm L0s */
     MmioAnd32 ((UINTN)(DBI_BASE + Cap + 0x14), ~BIT6);                   /* SLTCAP.HPC */
     MmioAnd32 ((UINTN)(DBI_BASE + Cap + 0x0C), ~BIT10);                  /* LNKCAP ASPM L0s */
@@ -305,11 +313,11 @@ STATIC VOID PcieInit (VOID)
   STOP_IF (5);
 
   /* 6. release PERST# (>=100 ms after power), start link training, wait for DL_Active */
-  gBS->Stall (100000);
-  Tlmm (79, 0x1 | BIT9, 1);
-  gBS->Stall (1000);
+  gBS->Stall (100000);                                                    /* 100 ms T_PVPERL */
+  Tlmm (79, 0x3 | (0 << 2) | (0 << 6) | BIT9, 1);                        /* PERST# high (pull-up, 2 mA) */
+  gBS->Stall (50000);                                                     /* 50 ms endpoint boot delay */
   MmioOr32 ((UINTN)(PARF_BASE + PARF_LTSSM), BIT8);
-  for (T = 0; T < 100; T++) {                                            /* up to ~1 s */
+  for (T = 0; T < 200; T++) {                                             /* up to ~2 s */
     if (Cap && (MmioRead16 ((UINTN)(DBI_BASE + Cap + 0x12)) & BIT13)) {
       break;
     }
@@ -317,8 +325,13 @@ STATIC VOID PcieInit (VOID)
   }
   mSt.Ltssm = MmioRead32 ((UINTN)(DBI_BASE + DBI_PL_DEBUG0));
   mSt.LinkStatus = Cap ? MmioRead32 ((UINTN)(DBI_BASE + Cap + 0x10)) : 0;
+  {
+    UINT32 ParfLt = MmioRead32 ((UINTN)(PARF_BASE + PARF_LTSSM));
+    DEBUG ((EFI_D_ERROR, "PcieInit: PARF_LTSSM %08x (state %02x)\n", ParfLt, ParfLt & 0x3F));
+  }
   if (!(mSt.LinkStatus & (BIT13 << 16))) {
     DEBUG ((EFI_D_ERROR, "PcieInit: link down (ltssm %x lnk %x)\n", mSt.Ltssm, mSt.LinkStatus));
+    gBS->Stall (3000000);
     return;
   }
   mSt.Step = 6;
@@ -328,7 +341,8 @@ STATIC VOID PcieInit (VOID)
   gBS->Stall (100000);
   mSt.Bus1Id = MmioRead32 ((UINTN)CFG_BASE);
   mSt.Step = 7;
-  DEBUG ((EFI_D_WARN, "PcieInit: link up, bus1 id %08x\n", mSt.Bus1Id));
+  DEBUG ((EFI_D_ERROR, "PcieInit: link UP! bus1 id %08x\n", mSt.Bus1Id));
+  gBS->Stall (5000000);
 }
 
 
@@ -373,16 +387,12 @@ PcieInitDxeEntry (
   EFI_STATUS S = gBS->LocateProtocol (&gEfiClockProtocolGuid, NULL, (VOID **)&mClock);
   if (EFI_ERROR (S)) {
     DEBUG ((EFI_D_ERROR, "PcieInit: no clock protocol %r\n", S));
-    SaveStatus ();
     return EFI_SUCCESS;
   }
   PcieInit ();
   if (mSt.Step >= 6) {
     InstallMcfg ();
   }
-  DEBUG ((EFI_D_WARN,
-          "PcieInit: summary step=%u phy=%08x ltssm=%08x lnk=%08x bus1=%08x errs=%08x\n",
-          mSt.Step, mSt.PhyStatus, mSt.Ltssm, mSt.LinkStatus, mSt.Bus1Id, mSt.ClockErrors));
   SaveStatus ();
   return EFI_SUCCESS;
 }

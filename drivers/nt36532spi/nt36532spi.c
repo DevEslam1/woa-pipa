@@ -95,8 +95,14 @@ typedef struct _DEV_CTX {
     USHORT scan;
     BOOLEAN sentUp;
     UCHAR lastCid[10];
+    UCHAR down[10]; USHORT lx[10], ly[10];   /* per-contact state: every contact that goes away gets a tip=0 report */
+    ULONG hbLift;
+    ULONG hbPolls, hbReads, hbFail, hbReports, hbDropped, hbTouch;
+    ULONG deadPolls, recoveries;      /* touch drop-out recovery (2026-11-28) */
+    LONGLONG lastRecover;
 } DEV_CTX, *PDEV_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEV_CTX, GetCtx)
+static VOID BringUp(PDEV_CTX c);
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD NtDeviceAdd;
@@ -501,7 +507,8 @@ static VOID SendReport(PDEV_CTX c, const TOUCH_REPORT *rep)
     WDFREQUEST r;
     if (!c->readQ) return;
     NTSTATUS st;
-    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) return;   /* nobody reading: drop */
+    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->readQ, &r))) { c->hbDropped++; return; }   /* nobody reading: drop */
+    c->hbReports++;
     st = CopyOut(r, rep, sizeof(*rep));
     if (!NT_SUCCESS(st)) LOG("report delivery failed %08X", st);
     WdfRequestComplete(r, st);
@@ -516,35 +523,91 @@ VOID NtPoll(WDFTIMER t)
     static ULONG rdfail;
     NTSTATUS rs;
     if (!c->fwOk || !c->se) { LOG("poll: stopped (fwOk=%d se=%p)", c->fwOk, c->se); return; }
+    c->hbPolls++;
     rs = NvtRead(c, EVENT_BUF_ADDR, d, POINT_DATA_LEN + PEN_DATA_LEN);
-    if (!NT_SUCCESS(rs)) { if (++rdfail <= 5) LOG("poll: read failed %08X", rs); goto rearm; }
+    if (!NT_SUCCESS(rs)) { c->hbFail++; if (++rdfail <= 5) LOG("poll: read failed %08X", rs); goto rearm; }
+    c->hbReads++;
+    {   /* Drop-out recovery: the NT36532 is flash-less. If it resets (ESD, rail glitch) it loses its firmware and
+           the event buffer reads the 0x77 ESD/reset pattern. After ~1 s of that, re-download the
+           firmware (at most once every 10 s). */
+        ULONG k, ff = 0, e77 = 1; LARGE_INTEGER now;   /* all-0xFF is NOT a failure: it is the normal idle
+                                                         buffer once a finger has been seen (touches keep coming) */
+        for (k = 0; k < 8; k++) { if (d[k] != 0x77) e77 = 0; }
+        if (e77) c->deadPolls++; else c->deadPolls = 0;
+        KeQuerySystemTimePrecise(&now);
+        if (c->deadPolls >= 50 && now.QuadPart - c->lastRecover > 100000000LL) {
+            c->lastRecover = now.QuadPart; c->recoveries++;
+            LOG("recover #%lu: controller not answering (%s for %lu polls) - re-downloading firmware",
+                c->recoveries, ff ? "all FF" : "0x77", c->deadPolls);
+            {                          /* release any finger the OS still thinks is down */
+                ULONG m = 0;
+                RtlZeroMemory(&rep, sizeof(rep)); rep.rid = RID_TOUCH;
+                for (k = 0; k < 10 && m < MAX_CONTACTS; k++)
+                    if (c->down[k]) { rep.c[m].cid = (UCHAR)k; rep.c[m].x = c->lx[k]; rep.c[m].y = c->ly[k]; m++; c->down[k] = 0; }
+                if (m) { rep.count = (UCHAR)m; c->scan = (USHORT)(c->scan + 200); rep.scan = c->scan; SendReport(c, &rep); }
+                c->lastFingers = 0;
+            }
+            BringUp(c);
+            LOG("recover #%lu: %s", c->recoveries, c->fwOk ? "firmware reloaded, polling resumes" : "FAILED (will retry)");
+            if (!c->fwOk) { c->fwOk = TRUE; c->deadPolls = 0; }   /* keep polling so a later retry can happen */
+            goto rearm;
+        }
+    }
+    {   /* heartbeat every ~10 s: shows whether polling, the SPI reads, the controller and the HID reader are alive */
+        static LARGE_INTEGER last; LARGE_INTEGER now; KeQuerySystemTimePrecise(&now);
+        if (now.QuadPart - last.QuadPart > 100000000LL) {
+            ULONG k, same77 = 1, sameFF = 1, zero = 1;
+            for (k = 1; k < 8; k++) { if (d[k] != 0x77) same77 = 0; if (d[k] != 0xFF) sameFF = 0; if (d[k]) zero = 0; }
+            LOG("hb: polls=%lu reads=%lu fail=%lu touches=%lu reports=%lu lifts=%lu dropped(no HID read)=%lu raw=%02X %02X %02X %02X %02X %02X %02X %02X%s%s%s",
+                c->hbPolls, c->hbReads, c->hbFail, c->hbTouch, c->hbReports, c->hbLift, c->hbDropped,
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                same77 ? " [ESD/reset pattern 0x77]" : "", sameFF ? " [all FF: idle]" : "", zero ? " [zeros]" : "");
+            last = now;
+            c->hbPolls = c->hbReads = c->hbFail = c->hbTouch = c->hbReports = c->hbDropped = c->hbLift = 0;
+        }
+    }
     RtlZeroMemory(&rep, sizeof(rep));
     rep.rid = RID_TOUCH;
-    for (i = 0; i < 10; i++) {
-        ULONG p = 6 * i, id = d[p] >> 3, stt = d[p] & 7;
-        if (id == 0 || id > 10) continue;
-        if (stt == 1 || stt == 2) {
-            ULONG x = (d[p + 1] << 8) | d[p + 2], y = (d[p + 3] << 8) | d[p + 4];
-            if (x > LX + 200 || y > LY + 200) continue;   /* junk */
-            if (x > LX) x = LX;                            /* edge contacts can read 18000/28800: clamp, don't drop */
-            if (y > LY) y = LY;
-            rep.c[n].tip = 1; rep.c[n].cid = (UCHAR)(id - 1); rep.c[n].x = (USHORT)x; rep.c[n].y = (USHORT)y;
-            n++;
+    {   /* 2026-11-28 touch drop-out fix: previously a contact that disappeared while another finger stayed down
+           (or was dropped as junk) never got a tip=0 report, so Windows kept it "down" forever. Once enough
+           ghost contacts piled up, Windows stopped taking touch input until reboot. Now: dedupe IDs, and every
+           contact that was down last time and is gone now is reported once with tip=0 at its last position. */
+        UCHAR cur[10] = { 0 }; ULONG k;
+        for (i = 0; i < 10; i++) {
+            ULONG p = 6 * i, id = d[p] >> 3, stt = d[p] & 7, cid;
+            if (id == 0 || id > 10) continue;
+            cid = id - 1;
+            if ((stt == 1 || stt == 2) && !cur[cid] && n < MAX_CONTACTS) {
+                ULONG x = (d[p + 1] << 8) | d[p + 2], y = (d[p + 3] << 8) | d[p + 4];
+                if (x > LX + 200 || y > LY + 200) continue;   /* junk (a down contact then gets lifted below) */
+                if (x > LX) x = LX;                            /* edge contacts can read 18000/28800: clamp */
+                if (y > LY) y = LY;
+                rep.c[n].tip = 1; rep.c[n].cid = (UCHAR)cid; rep.c[n].x = (USHORT)x; rep.c[n].y = (USHORT)y;
+                cur[cid] = 1; c->lx[cid] = (USHORT)x; c->ly[cid] = (USHORT)y;
+                n++;
+            }
+        }
+        k = n;
+        for (i = 0; i < 10 && k < MAX_CONTACTS; i++) {
+            if (c->down[i] && !cur[i]) {
+                rep.c[k].tip = 0; rep.c[k].cid = (UCHAR)i; rep.c[k].x = c->lx[i]; rep.c[k].y = c->ly[i];
+                k++; c->hbLift++;
+            }
+        }
+        for (i = 0; i < 10; i++) c->down[i] = cur[i];
+        if (k) {
+            c->scan = (USHORT)(c->scan + 200);   /* 20 ms in 100 us units */
+            rep.scan = c->scan;
+            rep.count = (UCHAR)k;
+            SendReport(c, &rep);
         }
     }
-    if (n || c->lastFingers) {         /* report while touching, plus one all-up report */
-        if (!n) {                       /* lift: send the previous contacts with tip=0 */
-            for (i = 0; i < c->lastFingers && i < MAX_CONTACTS; i++) { rep.c[i].cid = c->lastCid[i]; }
-        }
-        c->scan = (USHORT)(c->scan + 200);   /* 20 ms in 100 us units */
-        rep.scan = c->scan;
-        rep.count = (UCHAR)(n ? n : c->lastFingers);
-        SendReport(c, &rep);
-    }
+    if (n) c->hbTouch++;
     for (i = 0; i < n; i++) c->lastCid[i] = rep.c[i].cid;
     c->lastFingers = n;
 rearm:
     if (c->polling) WdfTimerStart(t, WDF_REL_TIMEOUT_IN_MS(n ? 10 : 20));
+    else LOG("poll: polling flag cleared - timer not re-armed");
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
@@ -627,19 +690,19 @@ NTSTATUS NtD0Exit(WDFDEVICE dev, WDF_POWER_DEVICE_STATE target)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
+/* Full controller bring-up: GENI init, chip id, firmware download, reset state, FW info.
+   Used at D0 entry and by the drop-out recovery in NtPoll. Returns with c->fwOk set on success. */
+static VOID BringUp(PDEV_CTX c)
 {
-    PDEV_CTX c = GetCtx(dev);
     static const PCWSTR files[] = { L"\\SystemRoot\\System32\\drivers\\nt36532_csot.bin", L"\\SystemRoot\\System32\\drivers\\nt36532_tianma.bin" };
     UCHAR b[40]; ULONG i; NTSTATUS st;
-    LOG("D0 entry (from D%d)", (int)prev - 1);
-    if (!c->se) return STATUS_SUCCESS;
-    if (!NT_SUCCESS(GeniInit(c))) return STATUS_SUCCESS;   /* never fail start during bring-up */
+    c->fwOk = FALSE;
+    if (!NT_SUCCESS(GeniInit(c))) return;
     c->inited = TRUE;
     RtlZeroMemory(b, sizeof(b));
     st = NvtRead(c, 0x1FB104, b, 7);
     LOG("chip id @1FB104 st=%08X: %02X %02X %02X %02X %02X %02X %02X", st, b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
-    if (b[3] != 0x32 || b[4] != 0x65 || b[5] != 0x03) { LOG("not an NT36532 - stop"); return STATUS_SUCCESS; }
+    if (b[3] != 0x32 || b[4] != 0x65 || b[5] != 0x03) { LOG("not an NT36532 - stop"); return; }
 
     for (i = 0; i < RTL_NUMBER_OF(files) && !c->fwOk; i++) {
         UCHAR *fw = NULL; ULONG len = 0;
@@ -651,7 +714,7 @@ NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         LOG("download %ws -> %08X", files[i], st);
         if (NT_SUCCESS(st)) c->fwOk = TRUE;
     }
-    if (!c->fwOk) return STATUS_SUCCESS;
+    if (!c->fwOk) return;
 
     CheckResetState(c, RESET_STATE_REK, 50);
     RtlZeroMemory(b, sizeof(b));
@@ -659,9 +722,19 @@ NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
     c->absX = (USHORT)((b[4] << 8) | b[5]); c->absY = (USHORT)((b[6] << 8) | b[7]);
     LOG("fw info: ver=%02X ~ver=%02X x_num=%u y_num=%u abs_x=%u abs_y=%u buttons=%u cascade=%u",
         b[0], b[1], b[2], b[3], c->absX, c->absY, b[10], b[33] & 1);
-    c->lastFingers = 0; c->logBudget = 0;
+    c->lastFingers = 0; c->logBudget = 0; c->deadPolls = 0;
+    RtlZeroMemory(c->down, sizeof(c->down));
+}
+
+NTSTATUS NtD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
+{
+    PDEV_CTX c = GetCtx(dev);
+    LOG("D0 entry (from D%d)", (int)prev - 1);
+    if (!c->se) return STATUS_SUCCESS;
+    BringUp(c);                        /* never fail start during bring-up */
+    if (!c->fwOk) return STATUS_SUCCESS;
     c->polling = TRUE;
     if (c->poll) WdfTimerStart(c->poll, WDF_REL_TIMEOUT_IN_MS(200));
-    LOG("polling started - touch the screen");
+    LOG("polling started - touch the screen (hb build)");
     return STATUS_SUCCESS;
 }

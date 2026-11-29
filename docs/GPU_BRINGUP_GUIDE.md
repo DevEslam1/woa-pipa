@@ -32,9 +32,10 @@ After pushing or running the CI workflows, download the latest artifacts from su
    - Built with `--pipa-gpu` in `acpi/make_pipa_k.py` to patch `GPU0._CRS` physical bases (`0x03D00000` / `0x03D60000` / `0x03D90000` / `0x0B290000` / `0x0B490000`) and protect touch pins `GPIO 8..11` / `GPIO 36` from PEP `TLMMGPIO` toggling (remapping to `GPIO 66` `sde_te`).
 2. **`pipa-drivers-arm64`** (from `.github/workflows/qcpep8250-arm64.yml`):
    - Contains the CI-built, test-signed ARM64 driver packages:
-     * `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`)
+     * `qcpep8250/` (`qcpep.sys`, `qcpep8250.inf`, `qcpep.cat`) — includes SM8250 Adreno KMD bandwidth route BCMs (`ACV`, `MC0`, `SH0`, `CN0` in `bus.c`), internal IOCTL routing (`EvtIoInternalDeviceControl`), `IOCTL_PEP_VENDOR_88882098` `{1, 0}` response, and `GPU0` F-state `FOOTSWITCH`/`CLOCK` bypass during adapter start (`woa-pipa-v2` ports `16a45cd`/`1f560b3`/`c3ca421`/`1976380`).
      * `ktz8866/` (`ktz8866.sys`, `ktz8866.inf`, `ktz8866.cat`)
-     * `nt36532spi/`, `pipapwr/`, `pipabt/`, `pipausbc/`, and `pipabatt/`
+     * `nt36532spi/`, `pipapwr/`, `pipabt/`, `pipausbc/`, `pipabatt/`, `pipafg/`
+     * `pipagpu/` (`pipagpu.sys`, standalone signed boot-start WDM helper ported from `woa-pipa-v2`: powers Adreno CX domain, CX branch clocks, 200 MHz GMU clock, sets `FAL10` veto + `GMU_GENERAL_7=1`, and runs SCM `PAS_INIT_IMAGE`/`PAS_MEM_SETUP` to stage `a650_zap.{mdt,b00..b02}` from `System32\drivers\`).
      * Test signing certificates `pipa_test_cert.cer` and `pipa_test_cert.pfx` (default PFX password: `pipa`).
 
 Download via the GitHub web UI or GitHub CLI:
@@ -161,6 +162,10 @@ After Stage 3 passes and KDNET is connected (keep KDNET active for first GPU boo
    - Sets `ConfigFlags=0x20` on `QCOM253A` (`\_SB.GPU0`).
    - Installs `C:\pipa-logs\dump_gpu.cmd` under `Run` to capture `pnputil` and `dxdiag /t C:\pipa-logs\dxdiag.txt` on logon.
    - Injects `staged_drivers\qcdx8250_pipa\qcdx8250.inf` via `DISM`.
+   - When using the `woa-pipa-v2` boot-start GPU helper (`pipagpu.sys`), ensure `pipagpu.sys` and `pipa_firmware/gpu/a650_zap.{mdt,b00..b02}` are copied to `C:\Windows\System32\drivers\` (done automatically by `scripts/linux/stage_drivers_offline.py --gpu-stage gpu` / `--all`), and register it when ready for Adreno bring-up:
+     ```bat
+     sc create pipagpu type= kernel start= boot error= normal binPath= System32\drivers\pipagpu.sys
+     ```
 3. Exit Mass Storage and boot:
    ```bat
    fastboot boot Mu-pipa-RELEASE.img

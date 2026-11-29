@@ -1,0 +1,53 @@
+;
+; pipafg.inf - Xiaomi Pad 6 (pipa) battery: PM8150B fuel gauge via SPMI (child of pipapwr)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %Mfg%
+CatalogFile = pipafg.cat
+DriverVer   = 11/23/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,""
+
+[SourceDisksFiles]
+pipafg.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Std,NTARM64.10.0...16299
+
+[Std.NTARM64.10.0...16299]
+%Desc% = Fg_Inst, PIPA\PM8150B_BATT
+
+[Fg_Inst.NT]
+CopyFiles = Fg_Files
+
+[Fg_Files]
+pipafg.sys
+
+[Fg_Inst.NT.Services]
+AddService = pipafg, 0x00000002, Fg_Svc
+
+[Fg_Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pipafg.sys
+
+[Fg_Inst.NT.Wdf]
+KmdfService = pipafg, Fg_Wdf
+
+[Fg_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Mfg  = "woa-pipa"
+Disk = "pipafg install disk"
+Desc = "pipa Battery (PM8150B fuel gauge)"

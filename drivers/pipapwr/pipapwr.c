@@ -116,6 +116,170 @@ static PUCHAR MapPhys(ULONGLONG pa, SIZE_T len)
     return (PUCHAR)MmMapIoSpaceEx(a, len, PAGE_READWRITE | PAGE_NOCACHE);
 }
 
+/* ---------------- apps SMMU: map PCIe0 stream IDs (QCA6390 Wi-Fi DMA) ----------------
+ * pipa UEFI leaves no SMR for PCIe0 (SID 0x1c00 root port, 0x1c01 bus1 dev0) and sCR0.USFCFG=1,
+ * so card DMA faults and the card then stalls the CPU on the next MMIO read.
+ * Same sequence as U-Boot drivers/iommu/qcom-hyp-smmu.c (EL1 under QHEE): take a free context bank,
+ * CBAR = S1_TRANS_S2_BYPASS VMID 0, SCTLR without M (no translation), then SMR = SID|VALID and
+ * S2CR = TRANS->cb. Never S2CR BYPASS (hypervisor). Only plain 32-bit stores (QHEE emulates them). */
+#define SMMU_BASE   0x15000000ull
+#define SMMU_SIZE   0x100000
+static ULONG SR(PUCHAR b, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(b + o)); }
+static VOID  SW(PUCHAR b, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(b + o), v); }
+static VOID SmmuMapPcie(VOID)
+{
+    static const ULONG sids[] = { 0x1c01, 0x1c00 };
+    PUCHAR b = MapPhys(SMMU_BASE, SMMU_SIZE);
+    ULONG idr0, idr1, nsmr, ncb, pg, cbOff, i, k, cb = 0xFFFFFFFF;
+    if (!b) { LOG("smmu: map failed"); return; }
+    idr0 = SR(b, 0x20); idr1 = SR(b, 0x24);
+    nsmr = idr0 & 0xFF; ncb = idr1 & 0xFF; pg = (idr1 & 0x80000000u) ? 0x10000 : 0x1000;
+    cbOff = pg * (1u << (((idr1 >> 28) & 7) + 1));
+    LOG("smmu: scr0=%08X idr0=%08X idr1=%08X nsmr=%u ncb=%u cb@+%X", SR(b, 0), idr0, idr1, nsmr, ncb, cbOff);
+    if (cbOff + ncb * pg > SMMU_SIZE || nsmr > 128) { LOG("smmu: unexpected layout, skip"); goto out; }
+    /* already mapped? reuse its context bank */
+    for (i = 0; i < nsmr; i++) {
+        ULONG smr = SR(b, 0x800 + 4 * i);
+        if ((smr & 0x80000000u) && (smr & 0x7FFF) == sids[0]) { LOG("smmu: sid %X already in smr%u s2cr=%08X", sids[0], i, SR(b, 0xC00 + 4 * i)); goto out; }
+    }
+    /* free context bank: CBAR == 0 (S2_TRANS, VMID 0, never configured) and not referenced by any S2CR */
+    for (i = 0; i < ncb && cb == 0xFFFFFFFF; i++) {
+        BOOLEAN used = FALSE;
+        if (SR(b, pg + 4 * i) != 0) continue;
+        for (k = 0; k < nsmr; k++)
+            if ((SR(b, 0x800 + 4 * k) & 0x80000000u) && ((SR(b, 0xC00 + 4 * k) >> 16) & 3) == 0 && (SR(b, 0xC00 + 4 * k) & 0xFF) == i) used = TRUE;
+        if (!used) cb = i;
+    }
+    if (cb == 0xFFFFFFFF) { LOG("smmu: no free context bank"); goto out; }
+    {
+        PUCHAR c = b + cbOff + cb * pg;
+        LOG("smmu: using cb%u (cbar=%08X sctlr=%08X)", cb, SR(b, pg + 4 * cb), SR(c, 0));
+        SW(b, pg + 4 * cb, 0x0001F000);            /* CBAR: S1_TRANS_S2_BYPASS, VMID 0 (same as CB0-5) */
+        SW(b, pg + 0x800 + 4 * cb, 1);             /* CBA2R: VA64 */
+        SW(c, 0x20, 0); SW(c, 0x24, 0); SW(c, 0x28, 0); SW(c, 0x2C, 0);   /* TTBR0/1 */
+        SW(c, 0x30, 0); SW(c, 0x38, 0); SW(c, 0x3C, 0);                    /* TCR, MAIR0/1 */
+        SW(c, 0x00, 0xE0);                         /* SCTLR: CFRE|CFIE|CFCFG, M=0 */
+        KeMemoryBarrier();
+        LOG("smmu: cb%u cbar=%08X cba2r=%08X sctlr=%08X", cb, SR(b, pg + 4 * cb), SR(b, pg + 0x800 + 4 * cb), SR(c, 0));
+    }
+    for (k = 0; k < sizeof(sids) / sizeof(sids[0]); k++) {
+        for (i = 0; i < nsmr; i++) if (!(SR(b, 0x800 + 4 * i) & 0x80000000u)) break;
+        if (i == nsmr) { LOG("smmu: no free smr"); break; }
+        SW(b, 0x800 + 4 * i, 0x80000000u | sids[k]);   /* SMR: valid, mask 0 */
+        SW(b, 0xC00 + 4 * i, cb);                      /* S2CR: TRANS -> cb */
+        KeMemoryBarrier();
+        LOG("smmu: sid %X -> smr%u=%08X s2cr=%08X", sids[k], i, SR(b, 0x800 + 4 * i), SR(b, 0xC00 + 4 * i));
+    }
+out:
+    MmUnmapIoSpace(b, SMMU_SIZE);
+}
+
+/* ---------------- SPMI (PMIC arbiter v5) read-only probe ----------------
+ * Battery gauge (PM8150B FG gen4, SID 2 @0x4000), charger (@0x1000) and Type-C/VBUS live behind SPMI.
+ * Same sequence as Linux drivers/spmi/spmi-pmic-arb.c v5: find APID for PPID (sid<<8 | addr>>8) in
+ * core+0x900+4*apid, then use the EE0 observer channel obsrvr + 0x80*apid: CMD = (READ=15)<<27 |
+ * (addr&0xff)<<4 | (len-1); poll STATUS bit0; data in RDATA0. Observer reads only, no writes. */
+#define SPMI_CORE   0x0c440000ull
+#define SPMI_CORE_SZ 0x1100
+#define SPMI_OBS    0x0e600000ull
+#define SPMI_OBS_SZ 0x10000
+static PUCHAR g_spmiCore, g_spmiObs;
+static LONG SpmiApid(USHORT ppid)
+{
+    ULONG n, v, found = 0xFFFF;
+    for (n = 0; 0x900 + 4 * n < SPMI_CORE_SZ; n++) {
+        v = SR(g_spmiCore, 0x900 + 4 * n);
+        if (v && ((v >> 8) & 0xFFF) == ppid) { found = n; break; }
+    }
+    return found == 0xFFFF ? -1 : (LONG)found;
+}
+static NTSTATUS SpmiRead(UCHAR sid, USHORT addr, UCHAR *buf, ULONG len)
+{
+    LONG apid = SpmiApid((USHORT)((sid << 8) | (addr >> 8)));
+    ULONG off, st = 0, i, d, t;
+    if (apid < 0 || len < 1 || len > 4) return STATUS_NOT_FOUND;
+    off = 0x80 * (ULONG)apid;
+    SW(g_spmiObs, off + 0x00, (15u << 27) | ((addr & 0xFFu) << 4) | (len - 1));
+    for (t = 0; t < 1000; t++) { st = SR(g_spmiObs, off + 0x08); if (st) break; KeStallExecutionProcessor(1); }
+    if (!(st & 1) || (st & 0xE)) return STATUS_IO_DEVICE_ERROR;
+    d = SR(g_spmiObs, off + 0x18);
+    for (i = 0; i < len; i++) buf[i] = (UCHAR)(d >> (8 * i));
+    return STATUS_SUCCESS;
+}
+static VOID SpmiProbe(VOID)
+{
+    static const struct { UCHAR sid; USHORT addr; UCHAR len; PCSTR name; } r[] = {
+        { 2, 0x4009, 2, "fg msoc" }, { 2, 0x41A0, 2, "fg vbat" }, { 2, 0x41A2, 2, "fg ibat" },
+        { 2, 0x4288, 2, "fg temp" }, { 2, 0x1006, 1, "chg status1" }, { 2, 0x110B, 1, "chg powerpath" },
+        { 2, 0x1104, 1, "dcdc/otg sts" }, { 2, 0x1506, 1, "typec misc" }, { 0, 0x0104, 1, "pm8150 rev" },
+    };
+    UCHAR b[4]; ULONG i; NTSTATUS st;
+    if (!g_spmiCore) g_spmiCore = MapPhys(SPMI_CORE, SPMI_CORE_SZ);
+    if (!g_spmiObs)  g_spmiObs  = MapPhys(SPMI_OBS, SPMI_OBS_SZ);
+    if (!g_spmiCore || !g_spmiObs) { LOG("spmi: map failed"); return; }
+    LOG("spmi: arb version %08X", SR(g_spmiCore, 0));
+    for (i = 0; i < RTL_NUMBER_OF(r); i++) {
+        RtlZeroMemory(b, sizeof(b));
+        st = SpmiRead(r[i].sid, r[i].addr, b, r[i].len);
+        LOG("spmi: %-14s sid%u %04X apid %ld st %lX = %02X %02X", r[i].name, r[i].sid, r[i].addr,
+            SpmiApid((USHORT)((r[i].sid << 8) | (r[i].addr >> 8))), st, b[0], b[1]);
+    }
+    if (SpmiRead(2, 0x4009, b, 2) == 0) LOG("spmi: battery ~%u%%", (ULONG)(((b[0] < b[1] ? b[0] : b[1]) - 1) * 98 / 253 + 1));
+    if (SpmiRead(2, 0x41A0, b, 2) == 0) LOG("spmi: vbat %u mV", (ULONG)(((ULONGLONG)(b[1] << 8 | b[0]) * 122070) / 1000000));
+    if (SpmiRead(2, 0x41A2, b, 2) == 0) LOG("spmi: ibat %ld mA (neg = charging)", (LONG)(((LONGLONG)(SHORT)(b[1] << 8 | b[0]) * 488281) / 1000000));
+}
+
+/* ---------------- GPU power probe (opt-in: \SystemRoot\pipa_gpuprobe.flag) ---------------- */
+#define GCC_BASE    0x00100000ull
+#define GPUCC_BASE  0x03D90000ull
+#define GPUSMMU     0x03DA0000ull
+static BOOLEAN FileExists(PCWSTR path)
+{
+    UNICODE_STRING u; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h; NTSTATUS st;
+    RtlInitUnicodeString(&u, path);
+    InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT);
+    if (NT_SUCCESS(st)) ZwClose(h);
+    return NT_SUCCESS(st);
+}
+static VOID GcSet(PUCHAR b, ULONG o, ULONG bits, PCSTR n)
+{
+    ULONG v = SR(b, o);
+    SW(b, o, v | bits);
+    KeStallExecutionProcessor(10);
+    LOG("gpu: %s [%05X] %08X -> %08X", n, o, v, SR(b, o));
+}
+static VOID GpuProbe(VOID)
+{
+    PUCHAR gcc, gcc52, gpucc, smmu; ULONG t, v;
+    if (!FileExists(L"\\SystemRoot\\pipa_gpuprobe.flag")) { LOG("gpu: probe off (no flag)"); return; }
+    gcc = MapPhys(GCC_BASE + 0x71000, 0x1000);
+    gcc52 = MapPhys(GCC_BASE + 0x52000, 0x1000);
+    gpucc = MapPhys(GPUCC_BASE, 0x9000);
+    smmu = MapPhys(GPUSMMU, 0x10000);
+    if (!gcc || !gcc52 || !gpucc || !smmu) { LOG("gpu: map failed"); return; }
+    LOG("gpu: step1 GCC branches");
+    GcSet(gcc, 0x004, 1, "gcc_gpu_cfg_ahb_clk");
+    GcSet(gcc52, 0x000, (1u << 15) | (1u << 16), "gcc_gpu_gpll0(_div)_clk_src votes");
+    GcSet(gcc, 0x00C, 1, "gcc_gpu_memnoc_gfx_clk");
+    GcSet(gcc, 0x018, 1, "gcc_gpu_snoc_dvm_gfx_clk");
+    LOG("gpu: step2 read GPUCC (needs cfg_ahb)");
+    LOG("gpu: cx_gdscr=%08X gx_gdscr=%08X hw_ctrl=%08X", SR(gpucc, 0x106C), SR(gpucc, 0x100C), SR(gpucc, 0x1540));
+    LOG("gpu: step3 GPUCC branches");
+    GcSet(gpucc, 0x1078, 1, "gpu_cc_ahb_clk");
+    GcSet(gpucc, 0x109C, 1, "gpu_cc_cxo_clk");
+    LOG("gpu: step4 CX GDSC on");
+    v = SR(gpucc, 0x106C);
+    SW(gpucc, 0x106C, v & ~1u);
+    for (t = 0; t < 1000 && !(SR(gpucc, 0x1540) & 0x80000000u); t++) KeStallExecutionProcessor(10);
+    LOG("gpu: cx_gdscr %08X -> %08X hw_ctrl=%08X after %lu0 us", v, SR(gpucc, 0x106C), SR(gpucc, 0x1540), t);
+    GcSet(gpucc, 0x5000, 1, "gpu_cc_hlos1_vote_gpu_smmu_clk");
+    LOG("gpu: step5 read Adreno SMMU");
+    LOG("gpu: smmu sCR0=%08X IDR0=%08X IDR1=%08X", SR(smmu, 0x0), SR(smmu, 0x20), SR(smmu, 0x24));
+    LOG("gpu: probe done - SMMU readable");
+    MmUnmapIoSpace(gcc, 0x1000); MmUnmapIoSpace(gcc52, 0x1000); MmUnmapIoSpace(gpucc, 0x9000); MmUnmapIoSpace(smmu, 0x10000);
+}
+
 static VOID MsSleep(ULONG ms) { LARGE_INTEGER t; t.QuadPart = -10000LL * ms; KeDelayExecutionThread(KernelMode, FALSE, &t); }
 
 static VOID UartSetup(PUCHAR se, ULONG div)
@@ -161,10 +325,10 @@ static VOID UartTx(PUCHAR se, const UCHAR *b, ULONG n)
     W(SE_GENI_M_CMD0, 1u << 27);
     for (i = 0; i < n; i += 4) {
         w = 0; for (t = 0; t < 4 && i + t < n; t++) w |= (ULONG)b[i + t] << (8 * t);
-        for (t = 0; t < 4000 && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) KeStallExecutionProcessor(50);
+        for (t = 0; t < 20000 && (R(SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFF) >= 14; t++) KeStallExecutionProcessor(50);
         W(SE_GENI_TX_FIFOn, w);
     }
-    for (t = 0; t < 2000 && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) KeStallExecutionProcessor(100);
+    for (t = 0; t < 20000 && !(R(SE_GENI_M_IRQ_STATUS) & 1u); t++) KeStallExecutionProcessor(100);
     if (g_verbose) LOG("tx %lu bytes m_irq=%08X status=%08X ios=%08X", n, R(SE_GENI_M_IRQ_STATUS), R(SE_GENI_STATUS), R(SE_GENI_IOS));
     if (!(R(SE_GENI_M_IRQ_STATUS) & 1u)) { W(SE_GENI_M_CMD_CTRL_REG, 1u << 2); KeStallExecutionProcessor(1000); }
     W(SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
@@ -474,7 +638,7 @@ typedef struct _FDO_CTX {
     PUCHAR se;                      /* QUP0 SE6, set once the controller is ready (ISR data path) */
     PUCHAR seMask;                  /* QUP0 SE6 mapped at D0 entry, used to mask a stray interrupt */
     WDFINTERRUPT irq;
-    BOOLEAN started, ready, childAdded;
+    BOOLEAN started, ready, childAdded, battAdded;
     UCHAR bdaddr[6];
     /* RX ring (ISR producer, DPC consumer; synchronized with the interrupt lock) */
     UCHAR ring[RING_SIZE]; ULONG rhead, rtail, rdrop;
@@ -792,6 +956,32 @@ static NTSTATUS AddChild(PFDO_CTX c)
 }
 
 /* ---------------- bring-up thread ---------------- */
+/* battery: static child PIPA\PM8150B_BATT for pipafg.sys (reads the PM8150B fuel gauge over SPMI) */
+static NTSTATUS AddSimpleChild(PFDO_CTX c, PCWSTR hwidS, PCWSTR instS, PCWSTR textS)
+{
+    PWDFDEVICE_INIT init; NTSTATUS st; WDFDEVICE child; WDF_OBJECT_ATTRIBUTES a;
+    UNICODE_STRING hwid, inst, text;
+    DECLARE_CONST_UNICODE_STRING(loc, L"pipapwr");
+    RtlInitUnicodeString(&hwid, hwidS); RtlInitUnicodeString(&inst, instS); RtlInitUnicodeString(&text, textS);
+    init = WdfPdoInitAllocate(c->dev);
+    if (!init) return STATUS_INSUFFICIENT_RESOURCES;
+    st = WdfPdoInitAssignDeviceID(init, &hwid);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAddHardwareID(init, &hwid);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAssignInstanceID(init, &inst);
+    if (NT_SUCCESS(st)) st = WdfPdoInitAddDeviceText(init, &text, &loc, 0x409);
+    if (!NT_SUCCESS(st)) { WdfDeviceInitFree(init); return st; }
+    WdfPdoInitSetDefaultLocale(init, 0x409);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a, PDO_CTX);
+    st = WdfDeviceCreate(&init, &a, &child);
+    if (!NT_SUCCESS(st)) { WdfDeviceInitFree(init); return st; }
+    PdoCtx(child)->parent = c->dev;
+    WdfFdoLockStaticChildListForIteration(c->dev);
+    st = WdfFdoAddStaticChild(c->dev, child);
+    WdfFdoUnlockStaticChildListFromIteration(c->dev);
+    if (!NT_SUCCESS(st)) WdfObjectDelete(child);
+    return st;
+}
+
 static VOID LoadTunables(PFDO_CTX c)
 {
     WDFKEY k;
@@ -865,9 +1055,42 @@ static VOID BtThread(PVOID ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* Hang catcher: when a stuck CPU blocks debugger break-in, set HangCatcherSec or
+   ed pipapwr!g_PipaBugcheckSec 0n120 and the watchdog thread bugchecks (0xE2) after N s. */
+volatile ULONG g_PipaBugcheckSec = 0;
+
+static VOID HangCatcher(PVOID ctx)
+{
+    LARGE_INTEGER d; ULONGLONG t0 = KeQueryInterruptTime();
+    UNREFERENCED_PARAMETER(ctx);
+    d.QuadPart = -10000000LL;
+    for (;;) {
+        ULONG lim = g_PipaBugcheckSec;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (lim && (KeQueryInterruptTime() - t0) / 10000000ULL >= lim) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "pipapwr: hang catcher firing after %lu s\n", lim);
+            KeBugCheckEx(0xE2, 0x50495041, lim, 0, 0);
+        }
+    }
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
 {
     WDF_DRIVER_CONFIG cfg;
+    HANDLE th;
+    {
+        RTL_QUERY_REGISTRY_TABLE q[2]; ULONG v = 0, def = 0;
+        RtlZeroMemory(q, sizeof(q));
+        q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+        q[0].Name = L"HangCatcherSec"; q[0].EntryContext = &v;
+        q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+        q[0].DefaultData = &def; q[0].DefaultLength = sizeof(ULONG);
+        if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path->Buffer, q, NULL, NULL)) && v) {
+            g_PipaBugcheckSec = v;
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "pipapwr: hang catcher armed: bugcheck 0xE2 after %lu s\n", v);
+        }
+    }
+    if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, HangCatcher, NULL))) ZwClose(th);
     WDF_DRIVER_CONFIG_INIT(&cfg, PwrDeviceAdd);
     return WdfDriverCreate(drv, path, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }
@@ -939,6 +1162,14 @@ NTSTATUS PwrD0Entry(WDFDEVICE dev, WDF_POWER_DEVICE_STATE prev)
         return STATUS_SUCCESS;
     }
     c->started = TRUE;
+    SmmuMapPcie();
+    SpmiProbe();
+    { static BOOLEAN once; if (!once) { once = TRUE; GpuProbe(); } }
+    if (!c->battAdded) {
+        NTSTATUS bst = AddSimpleChild(c, L"PIPA\\PM8150B_BATT", L"01", L"pipa Battery");
+        c->battAdded = NT_SUCCESS(bst);
+        LOG("battery child PDO st=%08X (kdquick)", bst);
+    }
     {   /* uart6's interrupt gets connected right after this callback: clock SE6 and mask it first */
         PUCHAR g = MapPhys(GCC_VOTE_PAGE, 0x1000), se;
         if (g) { WRITE_REGISTER_ULONG((volatile ULONG *)(g + 0x8), READ_REGISTER_ULONG((volatile ULONG *)(g + 0x8)) | (1u << 16)); MmUnmapIoSpace(g, 0x1000); }
