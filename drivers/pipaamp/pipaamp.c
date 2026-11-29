@@ -143,6 +143,9 @@ C_ASSERT(sizeof(AW_ACF_HDR) == 80u);
 C_ASSERT(sizeof(AW_ACF_DDE) == 64u);
 C_ASSERT(sizeof(AW_BIN_HDR) == 64u);
 C_ASSERT(sizeof(AW_ACF_REG_ENTRY) == 4u);
+C_ASSERT(FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Type) == 0u);
+C_ASSERT(FIELD_OFFSET(ACPI_METHOD_ARGUMENT, DataLength) == 2u);
+C_ASSERT(FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data) == 4u);
 
 typedef struct _AMP_INSTANCE_DEFAULTS {
     ULONG Uid;
@@ -263,67 +266,100 @@ static BOOLEAN PipaAmpAsciiStartsWith(
     return TRUE;
 }
 
-static const ACPI_METHOD_ARGUMENT *PipaAmpNextAcpiArg(
-    _In_ const ACPI_METHOD_ARGUMENT *arg,
-    _In_ const UCHAR *end
+static VOID PipaAmpReadAcpiArgHdr(
+    _In_reads_bytes_(4) const UCHAR *argPtr,
+    _Out_ USHORT *typeOut,
+    _Out_ USHORT *dataLenOut
 )
 {
-    const UCHAR *ptr = (const UCHAR *)arg;
-    ULONG avail;
-    ULONG dataLen;
-    ULONG step;
-
-    if (arg == NULL || end <= ptr) {
-        return NULL;
-    }
-    avail = (ULONG)(end - ptr);
-    if (avail < (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data)) {
-        return NULL;
-    }
-    dataLen = (ULONG)arg->DataLength;
-    step = (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data) +
-           ((dataLen > (ULONG)sizeof(ULONG)) ? dataLen : (ULONG)sizeof(ULONG));
-    if (step > avail) {
-        return NULL;
-    }
-    return (const ACPI_METHOD_ARGUMENT *)(ptr + step);
+    *typeOut = (USHORT)((USHORT)argPtr[0] | ((USHORT)argPtr[1] << 8));
+    *dataLenOut = (USHORT)((USHORT)argPtr[2] | ((USHORT)argPtr[3] << 8));
 }
 
-static BOOLEAN PipaAmpAcpiArgValid(_In_ const ACPI_METHOD_ARGUMENT *arg, _In_ const UCHAR *end)
+static BOOLEAN PipaAmpAcpiArgValid(
+    _In_opt_ const UCHAR *argPtr,
+    _In_ const UCHAR *end,
+    _Out_ USHORT *typeOut,
+    _Out_ USHORT *dataLenOut
+)
 {
-    const UCHAR *ptr = (const UCHAR *)arg;
     ULONG avail;
+    USHORT argType;
+    USHORT dataLen;
 
-    if (arg == NULL || end <= ptr) {
+    *typeOut = 0u;
+    *dataLenOut = 0u;
+
+    if (argPtr == NULL || end <= argPtr) {
         return FALSE;
     }
-    avail = (ULONG)(end - ptr);
+    avail = (ULONG)(end - argPtr);
     if (avail < (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data)) {
         return FALSE;
     }
-    if ((ULONG)arg->DataLength > avail - (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data)) {
+    PipaAmpReadAcpiArgHdr(argPtr, &argType, &dataLen);
+    if ((ULONG)dataLen > avail - (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data)) {
         return FALSE;
     }
+    *typeOut = argType;
+    *dataLenOut = dataLen;
     return TRUE;
 }
 
-static BOOLEAN PipaAmpExtractAcpiUlong(_In_ const ACPI_METHOD_ARGUMENT *arg, _Out_ ULONG *valOut)
+static const UCHAR *PipaAmpNextAcpiArg(
+    _In_opt_ const UCHAR *argPtr,
+    _In_ const UCHAR *end
+)
 {
+    USHORT argType = 0u;
+    USHORT dataLen = 0u;
+    ULONG avail;
+    ULONG step;
+
+    if (!PipaAmpAcpiArgValid(argPtr, end, &argType, &dataLen)) {
+        return NULL;
+    }
+    avail = (ULONG)(end - argPtr);
+    step = (ULONG)FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data) +
+           ((dataLen > (USHORT)sizeof(ULONG)) ? (ULONG)dataLen : (ULONG)sizeof(ULONG));
+    if (step > avail) {
+        return NULL;
+    }
+    return argPtr + step;
+}
+
+static BOOLEAN PipaAmpExtractAcpiUlong(
+    _In_opt_ const UCHAR *argPtr,
+    _In_ const UCHAR *end,
+    _Out_ ULONG *valOut
+)
+{
+    USHORT argType = 0u;
+    USHORT dataLen = 0u;
+    const UCHAR *dataPtr;
+
     *valOut = 0u;
-    if (arg->Type == ACPI_METHOD_ARGUMENT_INTEGER && arg->DataLength >= (USHORT)sizeof(ULONG)) {
-        *valOut = *(const ULONG *)arg->Data;
+    if (!PipaAmpAcpiArgValid(argPtr, end, &argType, &dataLen)) {
+        return FALSE;
+    }
+    dataPtr = argPtr + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+
+    if (argType == ACPI_METHOD_ARGUMENT_INTEGER && dataLen >= (USHORT)sizeof(ULONG)) {
+        ULONG val = 0u;
+        RtlCopyMemory(&val, dataPtr, sizeof(val));
+        *valOut = val;
         return TRUE;
     }
-    if (arg->Type == ACPI_METHOD_ARGUMENT_STRING && arg->DataLength > 0u) {
+    if (argType == ACPI_METHOD_ARGUMENT_STRING && dataLen > 0u) {
         CHAR tmp[16];
-        ULONG copyLen = (arg->DataLength < (USHORT)(sizeof(tmp) - 1u))
-            ? (ULONG)arg->DataLength
+        ULONG copyLen = (dataLen < (USHORT)(sizeof(tmp) - 1u))
+            ? (ULONG)dataLen
             : (ULONG)(sizeof(tmp) - 1u);
         ULONG parsed = 0u;
         ULONG i;
 
         RtlZeroMemory(tmp, sizeof(tmp));
-        RtlCopyMemory(tmp, arg->Data, copyLen);
+        RtlCopyMemory(tmp, dataPtr, copyLen);
         for (i = 0u; i < copyLen; i++) {
             if (tmp[i] >= '0' && tmp[i] <= '9') {
                 if (NT_SUCCESS(RtlCharToInteger(&tmp[i], 0u, &parsed))) {
@@ -398,7 +434,7 @@ static BOOLEAN PipaAmpQueryAcpiUid(_In_ WDFDEVICE dev, _Out_ ULONG *uidOut)
     UCHAR buf[256];
     PACPI_EVAL_OUTPUT_BUFFER out;
     const UCHAR *end;
-    const ACPI_METHOD_ARGUMENT *a0;
+    const UCHAR *a0;
     ULONG val = 0u;
     ULONG retLen = 0u;
     NTSTATUS st;
@@ -408,8 +444,8 @@ static BOOLEAN PipaAmpQueryAcpiUid(_In_ WDFDEVICE dev, _Out_ ULONG *uidOut)
     if (NT_SUCCESS(st)) {
         out = (PACPI_EVAL_OUTPUT_BUFFER)buf;
         end = buf + out->Length;
-        a0 = &out->Argument[0];
-        if (PipaAmpAcpiArgValid(a0, end) && PipaAmpExtractAcpiUlong(a0, &val)) {
+        a0 = buf + FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+        if (PipaAmpExtractAcpiUlong(a0, end, &val)) {
             *uidOut = val;
             return TRUE;
         }
@@ -426,36 +462,47 @@ static BOOLEAN PipaAmpQueryAcpiUid(_In_ WDFDEVICE dev, _Out_ ULONG *uidOut)
 }
 
 static VOID PipaAmpParseDsdPair(
-    _In_ const ACPI_METHOD_ARGUMENT *pairPkg,
+    _In_ const UCHAR *pairPtr,
     _In_ const UCHAR *pairEnd,
     _Inout_ PDEV_CTX c
 )
 {
-    const ACPI_METHOD_ARGUMENT *keyArg;
-    const ACPI_METHOD_ARGUMENT *valArg;
+    USHORT pairType = 0u;
+    USHORT pairLen = 0u;
+    const UCHAR *innerEnd;
+    const UCHAR *keyPtr;
+    USHORT keyType = 0u;
+    USHORT keyDataLen = 0u;
+    const UCHAR *valPtr;
+    USHORT valType = 0u;
+    USHORT valDataLen = 0u;
     ULONG val = 0u;
     const CHAR *key;
     ULONG keyLen;
 
-    if (pairPkg->Type != ACPI_METHOD_ARGUMENT_PACKAGE || pairPkg->DataLength == 0u) {
+    if (!PipaAmpAcpiArgValid(pairPtr, pairEnd, &pairType, &pairLen) ||
+        pairType != ACPI_METHOD_ARGUMENT_PACKAGE ||
+        pairLen == 0u) {
         return;
     }
 
-    keyArg = (const ACPI_METHOD_ARGUMENT *)pairPkg->Data;
-    if (!PipaAmpAcpiArgValid(keyArg, pairEnd) || keyArg->Type != ACPI_METHOD_ARGUMENT_STRING) {
+    keyPtr = pairPtr + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+    innerEnd = keyPtr + pairLen;
+    if (!PipaAmpAcpiArgValid(keyPtr, innerEnd, &keyType, &keyDataLen) ||
+        keyType != ACPI_METHOD_ARGUMENT_STRING) {
         return;
     }
 
-    valArg = PipaAmpNextAcpiArg(keyArg, pairEnd);
-    if (valArg == NULL || !PipaAmpAcpiArgValid(valArg, pairEnd)) {
+    valPtr = PipaAmpNextAcpiArg(keyPtr, innerEnd);
+    if (!PipaAmpAcpiArgValid(valPtr, innerEnd, &valType, &valDataLen)) {
         return;
     }
 
-    if (!PipaAmpExtractAcpiUlong(valArg, &val)) {
-        if (valArg->Type == ACPI_METHOD_ARGUMENT_PACKAGE && valArg->DataLength > 0u) {
-            const UCHAR *innerEnd = valArg->Data + valArg->DataLength;
-            const ACPI_METHOD_ARGUMENT *inner = (const ACPI_METHOD_ARGUMENT *)valArg->Data;
-            if (!PipaAmpAcpiArgValid(inner, innerEnd) || !PipaAmpExtractAcpiUlong(inner, &val)) {
+    if (!PipaAmpExtractAcpiUlong(valPtr, innerEnd, &val)) {
+        if (valType == ACPI_METHOD_ARGUMENT_PACKAGE && valDataLen > 0u) {
+            const UCHAR *nestedPtr = valPtr + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+            const UCHAR *nestedEnd = nestedPtr + valDataLen;
+            if (!PipaAmpExtractAcpiUlong(nestedPtr, nestedEnd, &val)) {
                 return;
             }
         } else {
@@ -463,8 +510,8 @@ static VOID PipaAmpParseDsdPair(
         }
     }
 
-    key = (const CHAR *)keyArg->Data;
-    keyLen = (ULONG)keyArg->DataLength;
+    key = (const CHAR *)(keyPtr + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data));
+    keyLen = (ULONG)keyDataLen;
 
     if (PipaAmpAsciiEquals(key, keyLen, "channel") && val < PIPAAMP_MAX_INSTANCES) {
         c->status.Channel = val;
@@ -478,36 +525,54 @@ static VOID PipaAmpParseDsdPair(
 }
 
 static VOID PipaAmpParseDsdPackageList(
-    _In_ const ACPI_METHOD_ARGUMENT *firstArg,
+    _In_ const UCHAR *firstArg,
     _In_ ULONG argCount,
     _In_ const UCHAR *end,
     _Inout_ PDEV_CTX c
 )
 {
-    const ACPI_METHOD_ARGUMENT *cur = firstArg;
+    const UCHAR *cur = firstArg;
     ULONG idx = 0u;
 
-    while (cur != NULL && idx + 1u < argCount && PipaAmpAcpiArgValid(cur, end)) {
-        const ACPI_METHOD_ARGUMENT *propPkg = PipaAmpNextAcpiArg(cur, end);
-        if (propPkg == NULL || !PipaAmpAcpiArgValid(propPkg, end)) {
+    while (cur != NULL && idx + 1u < argCount) {
+        USHORT curType = 0u;
+        USHORT curLen = 0u;
+        const UCHAR *propPtr;
+        USHORT propType = 0u;
+        USHORT propLen = 0u;
+
+        if (!PipaAmpAcpiArgValid(cur, end, &curType, &curLen)) {
+            break;
+        }
+        propPtr = PipaAmpNextAcpiArg(cur, end);
+        if (!PipaAmpAcpiArgValid(propPtr, end, &propType, &propLen)) {
             break;
         }
 
-        if (cur->Type == ACPI_METHOD_ARGUMENT_BUFFER &&
-            cur->DataLength == sizeof(g_AcpiDsdPropsUuid) &&
-            RtlCompareMemory(cur->Data, g_AcpiDsdPropsUuid, sizeof(g_AcpiDsdPropsUuid)) == sizeof(g_AcpiDsdPropsUuid) &&
-            propPkg->Type == ACPI_METHOD_ARGUMENT_PACKAGE) {
-            const UCHAR *pkgEnd = propPkg->Data + propPkg->DataLength;
-            const ACPI_METHOD_ARGUMENT *entry = (const ACPI_METHOD_ARGUMENT *)propPkg->Data;
+        if (curType == ACPI_METHOD_ARGUMENT_BUFFER &&
+            curLen == sizeof(g_AcpiDsdPropsUuid) &&
+            RtlCompareMemory(
+                cur + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data),
+                g_AcpiDsdPropsUuid,
+                sizeof(g_AcpiDsdPropsUuid)) == sizeof(g_AcpiDsdPropsUuid) &&
+            propType == ACPI_METHOD_ARGUMENT_PACKAGE) {
+            const UCHAR *entry = propPtr + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+            const UCHAR *pkgEnd = entry + propLen;
 
-            while (entry != NULL && (const UCHAR *)entry < pkgEnd && PipaAmpAcpiArgValid(entry, pkgEnd)) {
-                const UCHAR *entryEnd = entry->Data + entry->DataLength;
-                PipaAmpParseDsdPair(entry, entryEnd, c);
+            while (entry != NULL && entry < pkgEnd) {
+                USHORT entryType = 0u;
+                USHORT entryLen = 0u;
+                if (!PipaAmpAcpiArgValid(entry, pkgEnd, &entryType, &entryLen)) {
+                    break;
+                }
+                if (entryType == ACPI_METHOD_ARGUMENT_PACKAGE && entryLen > 0u) {
+                    PipaAmpParseDsdPair(entry, pkgEnd, c);
+                }
                 entry = PipaAmpNextAcpiArg(entry, pkgEnd);
             }
         }
 
-        cur = PipaAmpNextAcpiArg(propPkg, end);
+        cur = PipaAmpNextAcpiArg(propPtr, end);
         idx += 2u;
     }
 }
@@ -518,6 +583,9 @@ static VOID PipaAmpQueryAcpiDsd(_In_ WDFDEVICE dev, _Inout_ PDEV_CTX c)
     UCHAR *buf;
     PACPI_EVAL_OUTPUT_BUFFER out;
     const UCHAR *end;
+    const UCHAR *firstArg;
+    USHORT firstType = 0u;
+    USHORT firstLen = 0u;
     NTSTATUS st;
     const ULONG bufLen = 4096u;
 
@@ -530,15 +598,15 @@ static VOID PipaAmpQueryAcpiDsd(_In_ WDFDEVICE dev, _Inout_ PDEV_CTX c)
     if (NT_SUCCESS(st)) {
         out = (PACPI_EVAL_OUTPUT_BUFFER)buf;
         end = buf + out->Length;
+        firstArg = buf + FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
         if (out->Count == 1u &&
-            PipaAmpAcpiArgValid(&out->Argument[0], end) &&
-            out->Argument[0].Type == ACPI_METHOD_ARGUMENT_PACKAGE) {
-            const ACPI_METHOD_ARGUMENT *outer = &out->Argument[0];
-            const UCHAR *outerEnd = outer->Data + outer->DataLength;
-            const ACPI_METHOD_ARGUMENT *inner = (const ACPI_METHOD_ARGUMENT *)outer->Data;
+            PipaAmpAcpiArgValid(firstArg, end, &firstType, &firstLen) &&
+            firstType == ACPI_METHOD_ARGUMENT_PACKAGE) {
+            const UCHAR *inner = firstArg + FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
+            const UCHAR *outerEnd = inner + firstLen;
             PipaAmpParseDsdPackageList(inner, 64u, outerEnd, c);
         } else {
-            PipaAmpParseDsdPackageList(&out->Argument[0], out->Count, end, c);
+            PipaAmpParseDsdPackageList(firstArg, out->Count, end, c);
         }
     }
 
